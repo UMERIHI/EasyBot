@@ -819,7 +819,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var headroom: CGFloat { size * 0.28 }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Log.write("GhostBot v7 launched (smooth stop-look-turn, centered flip, right-edge clearance, full-screen target shooting)")
+        let k0 = keyboardIdleSeconds()
+        Log.write("GhostBot v8 launched (2D step-pivot turn, hover dead-zone, typing-bar avoidance)")
+        Log.write(String(format: "keyIdle probe: combined=%.2f hid=%.2f min=%.2f frontmost=%@",
+                         CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown),
+                         CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown),
+                         k0, NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil"))
         let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         pos = NSPoint(x: vf.maxX - size - 8, y: vf.minY)
 
@@ -961,7 +966,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var fxShown = false
 
     // ---------- v7: smooth animated turn (squash-flip around the true visual center)
-    let turnDur: CGFloat = 0.28
+    /// v8: quick grounded 2D step-pivot (was a 0.28s squash-flip that looked like a sheet of paper).
+    let turnDur: CGFloat = 0.18
     var turnActive = false
     var turnT: CGFloat = 0
     var turnFromLeft = true
@@ -1092,37 +1098,216 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return u * u * (3 - 2 * u)
     }
 
-    /// Advances the turn; returns the small weight-shift bounce (pt) for this frame.
-    func updateTurn(_ dt: CGFloat) -> CGFloat {
-        guard turnActive else {
-            pet.turnScaleX = nil
-            return 0
-        }
+    /// v8 turn pose for this frame: vertical bob (pt) plus squash factors.
+    var turnBob: CGFloat = 0
+    var turnSX: CGFloat = 1
+    var turnSY: CGFloat = 1
+    /// Smallest |horizontal scale| used during the current turn (logged; must stay >= 0.85).
+    var turnMinAbsScaleX: CGFloat = 1
+
+    /// v8: advances a grounded 2D step-pivot turn.
+    /// - 0.00-0.09s: anticipation dip (scaleY 0.94, scaleX 1.05, 2 pt squat, boots planted)
+    /// - 0.09s: crisp direction flip around the true visual center (rig x 235.5, no sideways jump)
+    ///          with a 3 pt weight-shift step bounce (scaleY 1.04, scaleX 0.96)
+    /// - 0.09-0.18s: settle back to scale (1, 1), walkPhase = 0
+    /// |scaleX| never goes below 0.85, so he never flattens into a sheet of paper.
+    func updateTurn(_ dt: CGFloat) {
+        turnBob = 0; turnSX = 1; turnSY = 1
+        pet.turnScaleX = nil   // v8: never drive the mirror through a fractional scale
+        guard turnActive else { return }
         turnT += dt
-        let u = min(1, turnT / turnDur)
-        let fromSign: CGFloat = turnFromLeft ? -1 : 1
-        let toSign: CGFloat = turnToLeft ? -1 : 1
-        if u < 0.5 {
-            let k = smoothstep(u / 0.5)
-            pet.turnScaleX = fromSign * (1 + (0.12 - 1) * k)
+        let half = turnDur / 2
+        if turnT < half {
+            let k = smoothstep(turnT / half)
+            turnSY = 1 + (0.94 - 1) * k
+            turnSX = 1 + (1.05 - 1) * k
+            turnBob = -2.0 * k
         } else {
             if !turnSwitched {
                 turnSwitched = true
                 pet.facingLeft = turnToLeft
+                Log.write("step-pivot flip facingLeft=\(pet.facingLeft) at midpoint t=\(String(format: "%.3f", turnT))s")
             }
-            let k = smoothstep((u - 0.5) / 0.5)
-            pet.turnScaleX = toSign * (0.12 + (1 - 0.12) * k)
+            let k = smoothstep((turnT - half) / half)
+            turnSY = 1.04 + (1.0 - 1.04) * k
+            turnSX = 0.96 + (1.0 - 0.96) * k
+            turnBob = 3.0 * (1 - k) * (1 - k)
         }
-        let bounce = 2.0 * sin(u * .pi)
-        if u >= 1 {
+        turnMinAbsScaleX = min(turnMinAbsScaleX, abs(turnSX))
+        if turnT >= turnDur {
             turnActive = false
             pet.facingLeft = turnToLeft
             pet.turnScaleX = nil
+            turnBob = 0; turnSX = 1; turnSY = 1
             walkPhase = 0
             legSwingBlend = 0
-            Log.write("turn done facingLeft=\(pet.facingLeft) (smooth squash-flip, centered pivot)")
+            Log.write("turn done facingLeft=\(pet.facingLeft) (v8 2D step-pivot, min |scaleX|=\(String(format: "%.2f", turnMinAbsScaleX)))")
+            turnMinAbsScaleX = 1
         }
-        return bounce
+    }
+
+
+    // ---------- v8: smart typing-bar avoidance
+    var avoidTypingBar = true
+    var typingAvoidActive = false
+    var avoidTargetX: CGFloat = 0
+    var avoidNeedsMove = false
+    var avoidArrived = false
+    var avoidWantLeft = false
+    var avoidLogClock: CGFloat = 0
+    var hoverTurnCooldown: CGFloat = 0
+
+    // fallback: bottom-bar click while a chat/browser app is frontmost
+    var lastClickIdle: Double = 1e9
+    var fallbackAvoidUntil: TimeInterval = 0
+
+    /// Seconds since the last key-down, from both event sources. Reads idle time only
+    /// (no key contents) and needs no Accessibility / Input Monitoring permission.
+    func keyboardIdleSeconds() -> Double {
+        min(CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown),
+            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown))
+    }
+
+    func mouseClickIdleSeconds() -> Double {
+        min(CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown),
+            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseDown))
+    }
+
+    func isTypingApp(_ bid: String) -> Bool {
+        if bid == "com.anysphere.sand" { return true }
+        let keys = ["safari", "chrome", "firefox", "microsoft.edgemac", "brave", "arc", "thebrowser",
+                    "messages", "slack", "discord", "whatsapp", "telegram", "messenger", "mail",
+                    "notion", "cursor", "vscode", "code", "terminal", "iterm", "notes", "textedit"]
+        let b = bid.lowercased()
+        return keys.contains { b.contains($0) }
+    }
+
+    var ghostCenterX: CGFloat { pos.x + PetView.visualCenterRigX * (size / PetView.rigCanvas) }
+
+    func updateTypingAvoidance(_ dt: CGFloat) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let keyIdle = keyboardIdleSeconds()
+        let clickIdle = mouseClickIdleSeconds()
+
+        // Fallback: a fresh left click in the bottom typing-bar region (y < 160, center X)
+        // while Grok Bot or a messaging/browser app is frontmost -> avoid for 10 s.
+        if clickIdle < lastClickIdle - 0.001 && clickIdle < 0.25 {
+            let m = NSEvent.mouseLocation
+            let vf = screenFrame()
+            let onGhost = pet.bodyRect.insetBy(dx: -2, dy: -2).contains(NSPoint(x: m.x - panel.frame.minX, y: m.y - panel.frame.minY))
+            let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+            if !onGhost && m.y - vf.minY < 160 && m.x > vf.width * 0.22 && m.x < vf.width * 0.78 && isTypingApp(bid) {
+                fallbackAvoidUntil = now + 10
+                Log.write("bottom-bar click at (\(Int(m.x)),\(Int(m.y))) frontmost=\(bid) -> typing avoidance for 10s")
+            }
+        }
+        lastClickIdle = clickIdle
+
+        guard avoidTypingBar else { return }
+        let typing = keyIdle < 4.0 || now < fallbackAvoidUntil
+
+        avoidLogClock += dt
+        if avoidLogClock >= 5 {
+            avoidLogClock = 0
+            Log.write(String(format: "keyIdle=%.2f fallback=%.1fs avoid=%@ state=%@ x=%d center=%d",
+                             keyIdle, max(0, fallbackAvoidUntil - now), typingAvoidActive ? "yes" : "no", "\(state)", Int(pos.x), Int(ghostCenterX)))
+        }
+
+        if typing && !typingAvoidActive && onGroundBehavior {
+            beginTypingAvoidance(keyIdle: keyIdle)
+        } else if !typing && typingAvoidActive {
+            endTypingAvoidance(reason: String(format: "typing stopped keyIdle=%.2f", keyIdle))
+        } else if typing && typingAvoidActive && onGroundBehavior && avoidArrived && !avoidNeedsMove {
+            // e.g. dragged and dropped back into the typing-bar zone: move out again
+            let vf = screenFrame()
+            let cx = ghostCenterX
+            if cx > vf.minX + vf.width * 0.20 && cx < vf.minX + vf.width * 0.80 && state != .checking {
+                typingAvoidActive = false
+                beginTypingAvoidance(keyIdle: keyIdle)
+            }
+        }
+    }
+
+    func beginTypingAvoidance(keyIdle: Double) {
+        typingAvoidActive = true
+        let vf = screenFrame()
+        let w = vf.width
+        let cx = ghostCenterX
+        let inZone = cx > vf.minX + w * 0.20 && cx < vf.minX + w * 0.80
+        fireRequested = false
+        wantRandomPause = false
+        if state == .shooting { shotPendingSpawn = false; flashLeft = 0 }
+        turnActive = false
+        pet.turnScaleX = nil
+        if inZone {
+            let centerOffset = PetView.visualCenterRigX * (size / PetView.rigCanvas)
+            let leftX = vf.minX + 100                         // safe left corner (~60-140)
+            let rightX = vf.minX + w - 225                    // safe right side (~w-260 ... w-190)
+            avoidTargetX = abs(pos.x - leftX) <= abs(pos.x - rightX) ? leftX : rightX
+            _ = centerOffset
+            avoidNeedsMove = true
+            avoidArrived = false
+            avoidWantLeft = avoidTargetX < pos.x
+            state = .walking
+            stateTime = 0
+            Log.write(String(format: "typing avoidance start keyIdle=%.2f center=%d in zone -> trot to x=%d", keyIdle, Int(cx), Int(avoidTargetX)))
+        } else {
+            avoidNeedsMove = false
+            avoidArrived = true
+            currentSpeed = 0
+            state = .idle
+            stateTime = 0
+            Log.write(String(format: "typing avoidance start keyIdle=%.2f center=%d already in safe side -> stay put", keyIdle, Int(cx)))
+        }
+    }
+
+    func endTypingAvoidance(reason: String) {
+        typingAvoidActive = false
+        avoidNeedsMove = false
+        Log.write("typing avoidance end (\(reason)) x=\(Int(pos.x))")
+        if onGroundBehavior { resumePatrol() }
+    }
+
+    /// Drives movement while avoiding. Returns true if he is stepping.
+    func stepTypingAvoidance(dt: CGFloat, ground: CGFloat) -> Bool {
+        pos.y = ground
+        guard avoidNeedsMove && !avoidArrived else {
+            currentSpeed = 0
+            if state != .idle { state = .idle; stateTime = 0 }
+            return false
+        }
+        let dx = avoidTargetX - pos.x
+        if abs(dx) > 2.0 && pet.facingLeft != avoidWantLeft {
+            // face the safe side with the grounded step-pivot before trotting
+            currentSpeed = 0
+            if !turnActive { startTurn(toLeft: avoidWantLeft, reason: "typing retreat") }
+            if state != .idle { state = .idle }
+            return false
+        }
+        if abs(dx) <= 2.0 {
+            pos.x = avoidTargetX
+            avoidArrived = true
+            avoidNeedsMove = false
+            currentSpeed = 0
+            state = .idle
+            stateTime = 0
+            walkPhase = 0
+            Log.write("typing avoidance arrived at safe side x=\(Int(pos.x)) center=\(Int(ghostCenterX)) -> wait politely")
+            return false
+        }
+        pet.facingLeft = dx < 0
+        let trot: CGFloat = 96
+        let dist = abs(dx)
+        var target = trot
+        if dist < 40 { target = max(18, trot * dist / 40) }
+        if currentSpeed < target { currentSpeed = min(target, currentSpeed + walkAccel * dt) }
+        else { currentSpeed = max(target, currentSpeed - walkDecel * dt) }
+        let stepDist = min(currentSpeed * dt, dist)
+        pos.x += (dx < 0 ? -1 : 1) * stepDist
+        walkPhase += stepDist / strideLength
+        if walkPhase > 2.0 * .pi { walkPhase -= 2.0 * .pi }
+        if state != .walking { state = .walking }
+        return stepDist > 0.001
     }
 
     func resumePatrol() {
@@ -1343,8 +1528,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cursorDY = mouse.y - hp.y
         cursorDist = hypot(cursorDX, cursorDY)
 
-        // v7: advance the turn animation (applies in every state)
-        let turnBounce = updateTurn(dt)
+        // v8: advance the grounded step-pivot turn (applies in every state)
+        updateTurn(dt)
+        updateTypingAvoidance(dt)
 
         // v7: advance full-screen FX
         if !fxView.fx.isEmpty { fxView.fx.step(dt) }
@@ -1356,12 +1542,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var remaining = pet.facingLeft ? (pos.x - leftEdge) : (rightEdge - pos.x)
 
             // ---- transitions into shooting / alert ----
-            if fireRequested && state != .shooting && !turnActive {
+            if fireRequested && state != .shooting && !turnActive && !typingAvoidActive {
                 beginShooting()
             }
 
-            let cursorNear = cursorDist < 260
-            if state != .shooting {
+            let cursorNear = cursorDist < 260 && !typingAvoidActive
+            if state != .shooting && !typingAvoidActive {
                 if cursorNear {
                     if state != .alert {
                         Log.write("cursor near dist=\(Int(cursorDist)) -> alert")
@@ -1381,6 +1567,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             // ---- movement ----
             var moving = false
+            if typingAvoidActive {
+                moving = stepTypingAvoidance(dt: dt, ground: ground)
+            } else {
             switch state {
             case .walking:
                 if paused { enterIdle(); break }
@@ -1472,11 +1661,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     walkPhase += sd / strideLength
                     moving = sd > 0.001
                 }
-                if abs(cursorDX) > 12 && !turnActive {
+                // v8: hover hysteresis. Inside the 45 pt dead-zone around his center he keeps
+                // facing, and hover turns are at least 0.45s apart, so a cursor near his face
+                // never makes him flip back and forth.
+                hoverTurnCooldown = max(0, hoverTurnCooldown - dt)
+                if abs(cursorDX) > 45 && !turnActive && hoverTurnCooldown <= 0 {
                     let wantLeft = cursorDX < 0
                     if pet.facingLeft != wantLeft {
-                        // v7: smooth centered turn instead of an instant mirror snap
                         startTurn(toLeft: wantLeft, reason: "alert cursor")
+                        hoverTurnCooldown = 0.45
                     }
                 }
 
@@ -1520,10 +1713,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
             case .idle:
                 currentSpeed = 0
-                if !paused { enterWalking() }
+                if !paused && !typingAvoidActive { enterWalking() }
 
             default:
                 break
+            }
             }
 
             // keep inside patrol bounds (never clamped into a stuck loop: edges trigger a check + turn)
@@ -1664,7 +1858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             // random shot scheduling while patrolling
-            if state == .walking && !paused && !wantRandomPause {
+            if state == .walking && !paused && !wantRandomPause && !typingAvoidActive {
                 shotClock += dt
                 if shotClock >= nextShotIn && remaining > 80 && cursorDist > 320 {
                     beginShooting()
@@ -1819,10 +2013,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         pet.pose = pose
-        pet.bob = bob + turnBounce
+        pet.bob = bob + turnBob
         pet.tilt = tilt
-        pet.squashX = sx
-        pet.squashY = sy
+        pet.squashX = sx * turnSX
+        pet.squashY = sy * turnSY
         pet.shakeX = shake
         placePanel()
         pet.needsDisplay = true
@@ -1885,6 +2079,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(item("Drop / Crash", #selector(menuDropCrash)))
         m.addItem(item("Walk / Pause", #selector(menuTogglePause)))
         m.addItem(item("Fire Burst", #selector(menuFireBurst)))
+        let avoid = item("Avoid Typing Bar", #selector(menuToggleAvoidTyping))
+        avoid.state = avoidTypingBar ? .on : .off
+        m.addItem(avoid)
         m.addItem(.separator())
         m.addItem(item("Quit GhostBot", #selector(menuQuit)))
         return m
@@ -1929,6 +2126,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc func menuToggleAvoidTyping() {
+        avoidTypingBar.toggle()
+        Log.write("avoidTypingBar=\(avoidTypingBar)")
+        if !avoidTypingBar && typingAvoidActive { endTypingAvoidance(reason: "menu off") }
+    }
+
     @objc func menuQuit() {
         Log.write("quit")
         NSApp.terminate(nil)
@@ -1937,6 +2140,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         if let i = menu.item(withTitle: "Walk / Pause") {
             i.state = paused ? .on : .off
+        }
+        if let i = menu.item(withTitle: "Avoid Typing Bar") {
+            i.state = avoidTypingBar ? .on : .off
         }
     }
 }
