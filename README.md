@@ -1,18 +1,35 @@
 # GhostBot
 
-A lightweight native macOS floating desktop companion (`GhostBot.app`) featuring a walking Call of Duty Ghost character that patrols along the bottom of your screen and opens Grok Bot when clicked.
+A lightweight native macOS floating desktop companion (`GhostBot.app`) featuring the cute grumpy chibi Call of Duty Ghost. He patrols along the bottom of your screen and opens Grok Bot's Main chat when clicked.
 
 ## Features
 - Transparent, borderless, always-on-top floating macOS panel (no Dock icon, stays visible across Spaces)
-- Full-width edge-to-edge patrol along the bottom of the screen with a 4-step walking animation
-- Interactive drag, toss, gravity, and crash-landing physics
-- Single click triggers Grok Bot (Point & Chat `⌥Space` when Accessibility is enabled, or opens Grok Bot directly)
-- Right-click and menu bar controls for size, pause/resume, Point & Chat, and Accessibility setup
+- Full-width edge-to-edge left-right patrol along the bottom of the screen with idle and walk frames
+- Interactive drag, toss, gravity, and crash-landing physics with a dizzy crash pose and recovery
+- **Single click opens Grok Bot's Main chat** through the `grokbot://` deep link, with no macOS Accessibility or System Settings permission prompt
+- Right-click context menu: **Open Grok Bot**, **Drop / Crash**, **Walk / Pause**, **Quit GhostBot**
+
+## Sprites
+- `ghost_idle.png` — standing
+- `ghost_walk1.png` — walk stride
+- `ghost_walk2.png` — opposite walk stride
+- `ghost_crash.png` — crashed, dizzy spiral eyes and stars
+
+Each sprite is a 256×256 transparent PNG.
+
+## Click behavior
+A click calls:
+
+```swift
+NSWorkspace.shared.open(URL(string: "grokbot://app/v1/agent?id=b7df32d5-c924-44e6-bb6b-ef2acac0625b")!)
+```
+
+If the `grokbot://` handler is unavailable, GhostBot falls back to launching `/Applications/Grok Bot.app`. No keyboard-event simulation and no Accessibility permission are used.
 
 ## Build & Run (macOS)
 ```bash
 mkdir -p ~/Applications/GhostBot.app/Contents/MacOS ~/Applications/GhostBot.app/Contents/Resources
-swiftc -O main.swift -framework Cocoa -framework ApplicationServices -o ~/Applications/GhostBot.app/Contents/MacOS/GhostBot
+swiftc -O main.swift -framework Cocoa -o ~/Applications/GhostBot.app/Contents/MacOS/GhostBot
 cp Info.plist ~/Applications/GhostBot.app/Contents/Info.plist
 cp ghost_idle.png ghost_walk1.png ghost_walk2.png ghost_crash.png ~/Applications/GhostBot.app/Contents/Resources/
 codesign --force --deep --sign - ~/Applications/GhostBot.app

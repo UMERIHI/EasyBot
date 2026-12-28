@@ -1,5 +1,4 @@
 import Cocoa
-import ApplicationServices
 
 // MARK: - Logging
 
@@ -23,18 +22,29 @@ enum Log {
     }
 }
 
-// MARK: - Grok Bot integration
+// MARK: - Grok Bot integration (zero permission)
 
 enum GrokBot {
     static let bundleID = "com.anysphere.sand"
     static let appPath = "/Applications/Grok Bot.app"
+    /// Opens Grok Bot directly on Main's chat. No Accessibility permission required.
+    static let chatURL = URL(string: "grokbot://app/v1/agent?id=b7df32d5-c924-44e6-bb6b-ef2acac0625b")!
 
     static func running() -> NSRunningApplication? {
         NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
     }
 
-    static var isFrontmost: Bool {
-        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == bundleID
+    /// Opens the Main chat through the grokbot:// deep link. Falls back to launching the app.
+    @discardableResult
+    static func openMainChat() -> Bool {
+        if NSWorkspace.shared.urlForApplication(toOpen: chatURL) != nil {
+            let ok = NSWorkspace.shared.open(chatURL)
+            Log.write("open deep link \(chatURL.absoluteString) -> \(ok)")
+            if ok { return true }
+        } else {
+            Log.write("no handler registered for grokbot:// ; falling back to app launch")
+        }
+        return openApp()
     }
 
     @discardableResult
@@ -60,38 +70,6 @@ enum GrokBot {
         Log.write("Grok Bot not found")
         NSSound.beep()
         return false
-    }
-
-    static var accessibilityGranted: Bool { AXIsProcessTrusted() }
-
-    /// Posts ⌥Space (key code 49) to open Grok Bot's Point & Chat overlay.
-    static func postPointAndChat() {
-        let src = CGEventSource(stateID: .hidSystemState)
-        guard let down = CGEvent(keyboardEventSource: src, virtualKey: 49, keyDown: true),
-              let up = CGEvent(keyboardEventSource: src, virtualKey: 49, keyDown: false) else {
-            Log.write("failed to create CGEvent")
-            return
-        }
-        down.flags = .maskAlternate
-        up.flags = .maskAlternate
-        down.post(tap: .cghidEventTap)
-        up.post(tap: .cghidEventTap)
-        Log.write("posted ⌥Space")
-    }
-
-    static func requestAccessibility() {
-        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(opts)
-    }
-
-    static func openAccessibilitySettings() {
-        let urls = [
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
-            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
-        ]
-        for s in urls {
-            if let u = URL(string: s), NSWorkspace.shared.open(u) { return }
-        }
     }
 }
 
@@ -267,7 +245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var headroom: CGFloat { size * 0.30 }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Log.write("GhostBot v2 launched; accessibility=\(GrokBot.accessibilityGranted)")
+        Log.write("GhostBot v3 launched (zero-permission grokbot:// click)")
         let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         pos = NSPoint(x: vf.maxX - size - 8, y: vf.minY)
 
@@ -297,9 +275,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         pet.onSingleClick = { [weak self] in self?.handleSingleClick() }
         pet.onDoubleClick = { [weak self] in
-            Log.write("double click -> open Grok Bot")
+            Log.write("double click -> open Grok Bot main chat")
             self?.startHop(count: 2)
-            GrokBot.openApp()
+            GrokBot.openMainChat()
         }
         pet.menuProvider = { [weak self] in self?.buildMenu() ?? NSMenu() }
         pet.onDragBegan = { [weak self] in self?.beginDrag() }
@@ -643,20 +621,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func handleSingleClick() {
         startHop(count: 1)
         pet.needsDisplay = true
-        let trusted = GrokBot.accessibilityGranted
-        Log.write("single click action; accessibility=\(trusted) grokFrontmost=\(GrokBot.isFrontmost)")
-        if trusted {
-            GrokBot.postPointAndChat()
-        } else {
-            let wasFront = GrokBot.isFrontmost
-            GrokBot.openApp()
-            if wasFront {
-                GrokBot.requestAccessibility()
-                showHint("Ghost clicked! Allow GhostBot in Accessibility to use ⌥Space Point & Chat.")
-            } else {
-                showHint("Ghost clicked — opened Grok Bot")
-            }
-        }
+        Log.write("single click -> open Grok Bot main chat via grokbot://")
+        GrokBot.openMainChat()
+    }
+
+    /// Right-click action: toss Ghost upward so he falls and crash-lands.
+    func dropCrash() {
+        if state == .dragging { return }
+        Log.write("menu Drop / Crash")
+        totalDragDist = 0
+        let vf = screenFrame()
+        pos.y = max(pos.y, vf.minY) + 1
+        startFall(vx: 0, vy: 520)
+        dropStartY = pos.y + 400   // guarantee a crash landing
     }
 
     func showHint(_ text: String) {
@@ -700,25 +677,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func buildMenu() -> NSMenu {
         let m = NSMenu()
         m.autoenablesItems = false
-        m.addItem(item("Point & Chat (⌥Space)", #selector(menuPointAndChat)))
         m.addItem(item("Open Grok Bot", #selector(menuOpenGrok)))
-        m.addItem(.separator())
-        m.addItem(item(paused ? "Resume Walking" : "Pause Walking", #selector(menuTogglePause)))
-        let sizeItem = NSMenuItem(title: "Size", action: nil, keyEquivalent: "")
-        let sub = NSMenu()
-        for (title, value) in [("Small", CGFloat(105)), ("Medium", CGFloat(140)), ("Large", CGFloat(180))] {
-            let it = item(title, #selector(menuSize(_:)))
-            it.representedObject = value
-            it.state = abs(size - value) < 0.5 ? .on : .off
-            sub.addItem(it)
-        }
-        sizeItem.submenu = sub
-        m.addItem(sizeItem)
-        m.addItem(.separator())
-        let ax = item(GrokBot.accessibilityGranted ? "Accessibility: Granted ✓" : "Allow Accessibility for ⌥Space…",
-                      #selector(menuAccessibility))
-        ax.isEnabled = !GrokBot.accessibilityGranted
-        m.addItem(ax)
+        m.addItem(item("Drop / Crash", #selector(menuDropCrash)))
+        m.addItem(item("Walk / Pause", #selector(menuTogglePause)))
         m.addItem(.separator())
         m.addItem(item("Quit GhostBot", #selector(menuQuit)))
         return m
@@ -746,17 +707,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu?.delegate = self
     }
 
-    @objc func menuPointAndChat() {
-        startHop(count: 1)
-        if GrokBot.accessibilityGranted {
-            GrokBot.postPointAndChat()
-        } else {
-            GrokBot.requestAccessibility()
-            GrokBot.openApp()
-        }
-    }
+    @objc func menuOpenGrok() { GrokBot.openMainChat() }
 
-    @objc func menuOpenGrok() { GrokBot.openApp() }
+    @objc func menuDropCrash() { dropCrash() }
 
     @objc func menuTogglePause() {
         paused.toggle()
@@ -774,11 +727,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.setFrame(NSRect(origin: pos, size: NSSize(width: size, height: size + headroom)), display: true)
         pet.headroom = headroom
         pet.needsDisplay = true
-    }
-
-    @objc func menuAccessibility() {
-        GrokBot.requestAccessibility()
-        GrokBot.openAccessibilitySettings()
     }
 
     @objc func menuQuit() { NSApp.terminate(nil) }
