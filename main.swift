@@ -209,10 +209,12 @@ final class PetView: NSView {
     var turnScaleX: CGFloat? = nil
     /// v7: measured visual bbox midpoint of the assembled neutral rig (rig x 124...347 -> 235.5).
     /// Mirroring around this axis keeps the silhouette fixed in place: zero sideways jump on flip.
-    static let visualCenterRigX: CGFloat = 235.5
-    /// v9 standing stance hip offsets (rig units, +x = facing direction)
-    static let backLegDX: CGFloat = -10
-    static let frontLegDX: CGFloat = 18
+    static let visualCenterRigX: CGFloat = 238.0
+    /// v10 standing stance hip offsets (rig units, +x = facing direction) for crisp separated chibi boots
+    static let backLegDX: CGFloat = -20
+    static let frontLegDX: CGFloat = 20
+    /// v10 subtle stealth pulse glow (0..1) when hiding Vault apps on double-click
+    var stealthPulse: CGFloat = 0
     /// v7: crash sprite bbox midpoint (rig x 54...487 -> 270.5).
     static let crashCenterRigX: CGFloat = 270.5
 
@@ -356,6 +358,18 @@ final class PetView: NSView {
         let muz = PetView.muzzleRig(gunCX: gunCX, gunCY: gunCY, armDeg: pose.frontArmDeg)
         if pose.muzzleFlash > 0.01 {
             drawMuzzleFlash(in: ctx, at: toCG(muz.x, muz.y), dir: muz.dir, scale: scale, intensity: pose.muzzleFlash)
+        }
+
+        // 7b. v10 subtle stealth ring pulse on double-click vault hide
+        if stealthPulse > 0.01 {
+            let p = 1.0 - stealthPulse
+            let ringR = side * (0.28 + p * 0.24)
+            let ringC = toCG(PetView.visualCenterRigX, 275)
+            ctx.saveGState()
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.42, green: 0.72, blue: 1.0, alpha: stealthPulse * 0.75).cgColor)
+            ctx.setLineWidth(max(1.5, 3.0 * stealthPulse))
+            ctx.strokeEllipse(in: CGRect(x: ringC.x - ringR, y: ringC.y - ringR, width: ringR * 2, height: ringR * 2))
+            ctx.restoreGState()
         }
 
         ctx.restoreGState()
@@ -895,8 +909,7 @@ final class GhostCharacter: NSObject {
 
         pet.onSingleClick = { [weak self] in self?.handleSingleClick() }
         pet.onDoubleClick = { [weak self] in
-            Log.write("double click -> open connected bot (no hop)")
-            self?.openConnectedBot()
+            self?.handleDoubleClick()
         }
         pet.onDragBegan = { [weak self] in self?.beginDrag() }
         pet.onDragMoved = { [weak self] p in self?.moveDrag(to: p) }
@@ -1531,8 +1544,10 @@ final class GhostCharacter: NSObject {
     }
 
     func landOnFeet() {
-        Log.write("landed on feet")
+        let dropH = dropStartY - screenFrame().minY
+        Log.write("landed on feet drop=\(Int(dropH))")
         vx = 0; vy = 0
+        if dropH > 40 { hub?.recordDrop(from: self) }
         if paused { enterIdle() } else { enterWalking() }
     }
 
@@ -1544,6 +1559,7 @@ final class GhostCharacter: NSObject {
         vy = min(260, abs(impactVY) * 0.22)
         slideVX = vx * 0.5 + (pet.facingLeft ? -1 : 1) * 40
         vx = 0
+        hub?.recordDrop(from: self)
     }
 
     // MARK: 30 FPS animation loop
@@ -1558,6 +1574,7 @@ final class GhostCharacter: NSObject {
         let ground = vf.minY
         stateTime += dt
         breathPhase += dt
+        if pet.stealthPulse > 0 { pet.stealthPulse = max(0, pet.stealthPulse - dt * 2.2) }
 
         // Periodic cute eye blink (every 3.2 - 5.5s, 115ms duration)
         if blinkRemaining > 0 {
@@ -1802,9 +1819,11 @@ final class GhostCharacter: NSObject {
             let b = legSwingBlend
 
             let speedAmp = b
+            let standBlend: CGFloat = max(0, min(1, 1.0 - speedAmp * 3.0))
             let maxLegDeg: CGFloat = 29.0 * speedAmp
-            pose.frontLegDeg = sin(walkPhase) * maxLegDeg
-            pose.backLegDeg = sin(walkPhase + .pi) * maxLegDeg
+            // v10: gentle A-stance (-5.5 / +5.5 deg) when standing so both chibi boots are clearly separated
+            pose.frontLegDeg = sin(walkPhase) * maxLegDeg + 5.5 * standBlend
+            pose.backLegDeg = sin(walkPhase + .pi) * maxLegDeg - 5.5 * standBlend
             pose.frontLegLift = max(0, cos(walkPhase)) * 14.0 * speedAmp
             pose.backLegLift = max(0, cos(walkPhase + .pi)) * 14.0 * speedAmp
             let frontReach = cos(pose.frontLegDeg * .pi / 180.0) * PetView.legLen - pose.frontLegLift
@@ -2151,6 +2170,17 @@ final class GhostCharacter: NSObject {
         openConnectedBot()
     }
 
+    func handleDoubleClick() {
+        if !SettingsStore.shared.vaultApps.isEmpty {
+            Log.write("double click -> hide vault apps (char=\(record.name))")
+            pet.stealthPulse = 1.0
+            hub?.hideVaultApps(triggeredBy: self)
+        } else {
+            Log.write("double click -> open connected bot (vault empty)")
+            openConnectedBot()
+        }
+    }
+
     func openConnectedBot() {
         let t = record.resolvedTarget()
         BotLauncher.open(mode: t.mode, url: t.url, appPath: t.appPath)
@@ -2204,6 +2234,13 @@ struct CharacterRecord: Codable, Identifiable, Equatable {
     }
 }
 
+struct VaultAppRecord: Codable, Identifiable, Equatable {
+    var id: String { bundleId }
+    var bundleId: String
+    var name: String
+    var appPath: String
+}
+
 final class SettingsStore: ObservableObject {
     static let shared = SettingsStore()
     static let grokMainURL = "grokbot://app/v1/agent?id=b7df32d5-c924-44e6-bb6b-ef2acac0625b"
@@ -2225,6 +2262,10 @@ final class SettingsStore: ObservableObject {
     @Published var customURL: String { didSet { d.set(customURL, forKey: "v9.customURL"); changed() } }
     @Published var appPath: String { didSet { d.set(appPath, forKey: "v9.appPath"); changed() } }
     @Published var characters: [CharacterRecord] { didSet { saveCharacters(); changed() } }
+    // v10: Secret Hidden-Apps Vault
+    @Published var vaultApps: [VaultAppRecord] { didSet { saveVaultApps(); changed() } }
+    @Published var vaultAutoHideOnMinimize: Bool { didSet { d.set(vaultAutoHideOnMinimize, forKey: "v10.vaultAutoHideOnMinimize"); changed() } }
+    @Published var vaultUnlockSeconds: Double { didSet { d.set(vaultUnlockSeconds, forKey: "v10.vaultUnlockSeconds"); changed() } }
 
     var onChange: (() -> Void)?
     private func changed() { onChange?() }
@@ -2245,15 +2286,48 @@ final class SettingsStore: ObservableObject {
         customURL = d.string(forKey: "v9.customURL") ?? ""
         appPath = d.string(forKey: "v9.appPath") ?? ""
         if let data = d.data(forKey: "v9.characters"),
-           let list = try? JSONDecoder().decode([CharacterRecord].self, from: data), !list.isEmpty {
-            characters = list
+           let decoded = try? JSONDecoder().decode([CharacterRecord].self, from: data),
+           !decoded.isEmpty {
+            characters = decoded
         } else {
             characters = [CharacterRecord()]
         }
+        if let vdata = d.data(forKey: "v10.vaultApps"),
+           let vdecoded = try? JSONDecoder().decode([VaultAppRecord].self, from: vdata) {
+            vaultApps = vdecoded
+        } else {
+            vaultApps = []
+        }
+        vaultAutoHideOnMinimize = d.object(forKey: "v10.vaultAutoHideOnMinimize") == nil ? false : d.bool(forKey: "v10.vaultAutoHideOnMinimize")
+        vaultUnlockSeconds = d.object(forKey: "v10.vaultUnlockSeconds") == nil ? 20.0 : max(10.0, min(60.0, d.double(forKey: "v10.vaultUnlockSeconds")))
     }
 
     private func saveCharacters() {
-        if let data = try? JSONEncoder().encode(characters) { d.set(data, forKey: "v9.characters") }
+        if let data = try? JSONEncoder().encode(characters) {
+            d.set(data, forKey: "v9.characters")
+        }
+    }
+
+    private func saveVaultApps() {
+        if let data = try? JSONEncoder().encode(vaultApps) {
+            d.set(data, forKey: "v10.vaultApps")
+        }
+    }
+
+    func isInVault(_ bundleId: String) -> Bool {
+        vaultApps.contains { $0.bundleId == bundleId }
+    }
+
+    func toggleVaultApp(bundleId: String, name: String, appPath: String) {
+        if let idx = vaultApps.firstIndex(where: { $0.bundleId == bundleId }) {
+            vaultApps.remove(at: idx)
+        } else {
+            vaultApps.append(VaultAppRecord(bundleId: bundleId, name: name, appPath: appPath))
+        }
+    }
+
+    func removeVaultApp(_ bundleId: String) {
+        vaultApps.removeAll { $0.bundleId == bundleId }
     }
 
     func nextShotDelay() -> CGFloat {
@@ -2322,10 +2396,19 @@ final class AppHub: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
     /// Character whose right-click menu is open (actions target it).
     weak var menuTarget: GhostCharacter?
 
+    // v10: Hidden-Apps Vault & Stealth Disappear Mode
+    var stealthMode = false
+    var dropTimestamps: [TimeInterval] = []
+    var vaultUnlocked = false
+    var vaultUnlockDeadline: TimeInterval = 0
+    var vaultPanel: NSPanel?
+    var vaultUnhideGrace: [String: TimeInterval] = [:]
+    var lastAutoHideCheck: TimeInterval = 0
+
     var primary: GhostCharacter? { characters.first }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Log.write("GhostBot v9 launched (Settings & Character Hub, custom bot connector, multi-character)")
+        Log.write("GhostBot v10 launched (separated boots, full-body preview, Hidden-Apps Vault, Stealth mode)")
         setupFXOverlay()
         let store = SettingsStore.shared
         for rec in store.characters { spawn(record: rec) }
@@ -2339,7 +2422,12 @@ final class AppHub: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
         lastStepTime = ProcessInfo.processInfo.systemUptime
         restartTimer()
 
-        if CommandLine.arguments.contains("--open-settings") {
+        if CommandLine.arguments.contains("--open-vault") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.model.tab = 2
+                self?.showSettings()
+            }
+        } else if CommandLine.arguments.contains("--open-settings") {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.showSettings() }
         }
     }
@@ -2393,6 +2481,7 @@ final class AppHub: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
         for (i, c) in characters.enumerated() {
             c.slot = i
             c.applySettings()
+            if stealthMode { c.panel.orderOut(nil) }
         }
         model.objectWillChange.send()
     }
@@ -2441,30 +2530,231 @@ final class AppHub: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
         let now = ProcessInfo.processInfo.systemUptime
         let dt = CGFloat(min(max(now - lastStepTime, 0.001), 0.05))
         lastStepTime = now
-        if !fxView.fx.isEmpty { fxView.fx.step(dt) }
-        for c in characters where !c.hidden { c.step() }
-        if fxView.fx.isEmpty {
-            if fxShown {
+
+        // v10: Vault countdown & optional auto-hide check
+        if vaultUnlocked {
+            let rem = vaultUnlockDeadline - now
+            if rem <= 0 {
+                lockVault()
+            } else {
+                let secs = Int(ceil(rem))
+                if model.vaultSecondsLeft != secs { model.vaultSecondsLeft = secs }
+            }
+        }
+        if SettingsStore.shared.vaultAutoHideOnMinimize && now - lastAutoHideCheck >= 1.0 {
+            lastAutoHideCheck = now
+            checkAutoHideVaultApps(now: now)
+        }
+
+        if !stealthMode {
+            if !fxView.fx.isEmpty { fxView.fx.step(dt) }
+            for c in characters where !c.hidden { c.step() }
+            if fxView.fx.isEmpty {
+                if fxShown {
+                    fxView.needsDisplay = true
+                    fxWindow.orderOut(nil)
+                    fxShown = false
+                }
+            } else {
+                syncFXOverlayFrame()
+                if !fxShown {
+                    fxWindow.orderFrontRegardless()
+                    fxShown = true
+                }
                 fxView.needsDisplay = true
-                fxWindow.orderOut(nil)
-                fxShown = false
             }
-        } else {
-            syncFXOverlayFrame()
-            if !fxShown {
-                fxWindow.orderFrontRegardless()
-                fxShown = true
-            }
-            fxView.needsDisplay = true
         }
         model.tick += 1
+    }
+
+    // MARK: v10 Secret Hidden-Apps Vault & Stealth Mode
+
+    func hideVaultApps(triggeredBy char: GhostCharacter?) {
+        let vaultIDs = Set(SettingsStore.shared.vaultApps.map { $0.bundleId })
+        guard !vaultIDs.isEmpty else { return }
+        var hidNames: [String] = []
+        for app in NSWorkspace.shared.runningApplications {
+            if let bid = app.bundleIdentifier, vaultIDs.contains(bid) {
+                app.hide()
+                hidNames.append(app.localizedName ?? bid)
+            }
+        }
+        if vaultUnlocked { lockVault() }
+        model.vaultStatusNote = hidNames.isEmpty ? "No Vault apps currently running" : "Hid \(hidNames.count) app(s): \(hidNames.joined(separator: ", "))"
+        Log.write("vault hide: \(model.vaultStatusNote)")
+    }
+
+    func recordDrop(from char: GhostCharacter) {
+        let now = ProcessInfo.processInfo.systemUptime
+        dropTimestamps = dropTimestamps.filter { now - $0 <= 10.0 }
+        dropTimestamps.append(now)
+        Log.write("vault drop count=\(dropTimestamps.count)/3 within 10s")
+        if dropTimestamps.count >= 3 {
+            dropTimestamps.removeAll()
+            unlockVault(near: char)
+        }
+    }
+
+    func unlockVault(near char: GhostCharacter?) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let dur = max(10.0, min(60.0, SettingsStore.shared.vaultUnlockSeconds))
+        vaultUnlocked = true
+        vaultUnlockDeadline = now + dur
+        model.vaultUnlocked = true
+        model.vaultSecondsLeft = Int(ceil(dur))
+        showVaultBar(near: char)
+        Log.write("vault UNLOCKED for \(Int(dur))s")
+    }
+
+    func lockVault() {
+        vaultUnlocked = false
+        vaultUnlockDeadline = 0
+        model.vaultUnlocked = false
+        model.vaultSecondsLeft = 0
+        vaultPanel?.orderOut(nil)
+        Log.write("vault LOCKED")
+    }
+
+    func showVaultBar(near char: GhostCharacter?) {
+        let width: CGFloat = 340
+        let rows = max(1, SettingsStore.shared.vaultApps.count)
+        let height: CGFloat = min(300, 68 + CGFloat(min(rows, 5)) * 44)
+        if vaultPanel == nil {
+            let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                            styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = true
+            p.level = .statusBar
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            p.hidesOnDeactivate = false
+            p.isReleasedWhenClosed = false
+            let host = NSHostingView(rootView: VaultBarView(model: model, hub: self))
+            p.contentView = host
+            vaultPanel = p
+        }
+        guard let p = vaultPanel else { return }
+        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var px: CGFloat
+        var py: CGFloat
+        if let c = char {
+            px = c.pos.x + c.size * 0.5 - width * 0.5
+            py = c.pos.y + c.size + 14
+        } else {
+            px = vf.midX - width * 0.5
+            py = vf.minY + 160
+        }
+        px = max(vf.minX + 12, min(vf.maxX - width - 12, px))
+        py = max(vf.minY + 12, min(vf.maxY - height - 12, py))
+        p.setFrame(NSRect(x: px, y: py, width: width, height: height), display: true)
+        p.orderFrontRegardless()
+    }
+
+    func unhideVaultApp(_ rec: VaultAppRecord) {
+        let now = ProcessInfo.processInfo.systemUptime
+        vaultUnhideGrace[rec.bundleId] = now + 5.0
+        if let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == rec.bundleId }) {
+            app.unhide()
+            app.activate(options: .activateIgnoringOtherApps)
+            Log.write("vault unhid & activated \(rec.name) (\(rec.bundleId))")
+            return
+        }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        if !rec.appPath.isEmpty && FileManager.default.fileExists(atPath: rec.appPath) {
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: rec.appPath), configuration: cfg, completionHandler: nil)
+            Log.write("vault launched \(rec.name) from \(rec.appPath)")
+        } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: rec.bundleId) {
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg, completionHandler: nil)
+            Log.write("vault launched \(rec.name) via bundleId")
+        }
+    }
+
+    func checkAutoHideVaultApps(now: TimeInterval) {
+        let vaultIDs = Set(SettingsStore.shared.vaultApps.map { $0.bundleId })
+        guard !vaultIDs.isEmpty else { return }
+        var onScreenPIDs = Set<pid_t>()
+        if let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
+            for w in list {
+                let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+                if layer == 0, let pid = w[kCGWindowOwnerPID as String] as? pid_t {
+                    onScreenPIDs.insert(pid)
+                }
+            }
+        }
+        for app in NSWorkspace.shared.runningApplications {
+            guard let bid = app.bundleIdentifier, vaultIDs.contains(bid) else { continue }
+            if app.isActive || app.isHidden { continue }
+            if now < (vaultUnhideGrace[bid] ?? 0) { continue }
+            if !onScreenPIDs.contains(app.processIdentifier) {
+                app.hide()
+                Log.write("vault auto-hide (minimized/no visible window): \(app.localizedName ?? bid)")
+            }
+        }
+    }
+
+    func setStealthMode(_ hide: Bool) {
+        stealthMode = hide
+        model.stealthMode = hide
+        if hide {
+            lockVault()
+            dropTimestamps.removeAll()
+            for c in characters { c.panel.orderOut(nil) }
+            fxWindow.orderOut(nil)
+            fxShown = false
+            statusItem?.button?.toolTip = "GhostBot (Stealth — Hidden)"
+            Log.write("stealth mode ON (Ghost hidden off-screen)")
+        } else {
+            // User rule: reopening Ghost from menu bar keeps Hidden Vault LOCKED until 3-drop gesture!
+            dropTimestamps.removeAll()
+            if vaultUnlocked { lockVault() }
+            for c in characters where c.record.visible { c.panel.orderFrontRegardless() }
+            statusItem?.button?.toolTip = "GhostBot"
+            Log.write("stealth mode OFF (Ghost restored; vault remains locked)")
+        }
+    }
+
+    func addVaultAppViaPicker() {
+        NSApp.activate(ignoringOtherApps: true)
+        let p = NSOpenPanel()
+        p.title = "Add App to Hidden Vault"
+        p.message = "Choose a Mac app to hide inside GhostBot's Vault"
+        p.directoryURL = URL(fileURLWithPath: "/Applications")
+        p.allowedContentTypes = [.application]
+        p.allowsMultipleSelection = false
+        p.canChooseDirectories = false
+        p.treatsFilePackagesAsDirectories = false
+        guard p.runModal() == .OK, let url = p.url else { return }
+        let bundle = Bundle(url: url)
+        let bid = bundle?.bundleIdentifier ?? url.path
+        let name = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        if !SettingsStore.shared.isInVault(bid) {
+            SettingsStore.shared.vaultApps.append(VaultAppRecord(bundleId: bid, name: name, appPath: url.path))
+            Log.write("added vault app \(name) (\(bid))")
+        }
+    }
+
+    func runningRegularApps() -> [(bundleId: String, name: String, appPath: String, icon: NSImage, isHidden: Bool)] {
+        let myBid = Bundle.main.bundleIdentifier ?? ""
+        var seen = Set<String>()
+        var out: [(bundleId: String, name: String, appPath: String, icon: NSImage, isHidden: Bool)] = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular, let bid = app.bundleIdentifier, bid != myBid, !seen.contains(bid) else { continue }
+            seen.insert(bid)
+            let name = app.localizedName ?? bid
+            let path = app.bundleURL?.path ?? ""
+            let icon = app.icon ?? NSWorkspace.shared.icon(forFile: path)
+            out.append((bid, name, path, icon, app.isHidden))
+        }
+        return out.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
     // MARK: Settings window
 
     @objc func showSettings() {
         if settingsWindow == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 720),
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 740),
                              styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
                              backing: .buffered, defer: false)
             w.title = "GhostBot"
@@ -2473,7 +2763,7 @@ final class AppHub: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
             w.delegate = self
             let host = NSHostingView(rootView: SettingsRootView(model: model, hub: self))
             w.contentView = host
-            w.setContentSize(NSSize(width: 600, height: 720))
+            w.setContentSize(NSSize(width: 640, height: 740))
             w.center()
             settingsWindow = w
         }
@@ -2496,6 +2786,11 @@ final class AppHub: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
         m.addItem(item("Fire Burst", #selector(menuFireBurst)))
         m.addItem(item("Drop / Crash", #selector(menuDropCrash)))
         m.addItem(item("Walk / Pause", #selector(menuTogglePause)))
+        m.addItem(.separator())
+        m.addItem(item("Hide Vault Apps", #selector(menuHideVaultApps)))
+        let stealthItem = item(stealthMode ? "Show Ghost" : "Hide Ghost (Stealth)", #selector(menuToggleStealth))
+        stealthItem.tag = 901
+        m.addItem(stealthItem)
         m.addItem(.separator())
         m.addItem(item("Quit GhostBot", #selector(menuQuit)))
         m.items.forEach { $0.representedObject = target?.record.id }
@@ -2568,6 +2863,14 @@ final class AppHub: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
         Log.write("patrolWalking=\(st.patrolWalking)")
     }
 
+    @objc func menuHideVaultApps() {
+        hideVaultApps(triggeredBy: primary)
+    }
+
+    @objc func menuToggleStealth() {
+        setStealthMode(!stealthMode)
+    }
+
     @objc func menuQuit() {
         Log.write("quit")
         NSApp.terminate(nil)
@@ -2576,6 +2879,9 @@ final class AppHub: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDel
     func menuWillOpen(_ menu: NSMenu) {
         if let i = menu.item(withTitle: "Walk / Pause") {
             i.state = SettingsStore.shared.patrolWalking ? .off : .on
+        }
+        if let s = menu.item(withTag: 901) {
+            s.title = stealthMode ? "Show Ghost" : "Hide Ghost (Stealth)"
         }
     }
 
@@ -2636,6 +2942,11 @@ final class HubModel: ObservableObject {
     @Published var tab: Int = 0
     @Published var tick: Int = 0
     @Published var testResult: String = ""
+    @Published var stealthMode: Bool = false
+    @Published var vaultUnlocked: Bool = false
+    @Published var vaultSecondsLeft: Int = 0
+    @Published var vaultStatusNote: String = ""
+    @Published var vaultRefreshTick: Int = 0
 }
 
 struct SettingsRootView: View {
@@ -2646,22 +2957,23 @@ struct SettingsRootView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Image(nsImage: hub.loadImage("part_head"))
+                Image(nsImage: hub.loadImage("ghost_preview_full"))
                     .resizable().interpolation(.high).scaledToFit()
-                    .frame(width: 30, height: 30)
+                    .frame(width: 34, height: 34)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("GhostBot Control Center").font(.system(size: 15, weight: .semibold))
-                    Text("Desktop companions · v9.0").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text("Desktop companions · v10.0").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Picker("", selection: $model.tab) {
                     Text("Behavior").tag(0)
                     Text("Connect Bot").tag(1)
-                    Text("Characters").tag(2)
+                    Text("Vault").tag(2)
+                    Text("Characters").tag(3)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 300)
+                .frame(width: 336)
             }
             .padding(.horizontal, 18)
             .padding(.top, 30)
@@ -2670,13 +2982,14 @@ struct SettingsRootView: View {
             Group {
                 switch model.tab {
                 case 1: ConnectBotTab(model: model, store: store, hub: hub)
-                case 2: CharactersTab(model: model, store: store, hub: hub)
+                case 2: VaultTab(model: model, store: store, hub: hub)
+                case 3: CharactersTab(model: model, store: store, hub: hub)
                 default: BehaviorTab(model: model, store: store, hub: hub)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .frame(width: 600, height: 720)
+        .frame(width: 640, height: 740)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 }
@@ -2708,25 +3021,26 @@ struct BehaviorTab: View {
                 Card {
                     HStack(spacing: 14) {
                         ZStack {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(LinearGradient(colors: [Color.gray.opacity(0.25), Color.gray.opacity(0.08)], startPoint: .top, endPoint: .bottom))
-                            Image(nsImage: hub.loadImage("part_head"))
-                                .resizable().interpolation(.high).scaledToFit().padding(6)
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(LinearGradient(colors: [Color.gray.opacity(0.28), Color.gray.opacity(0.10)], startPoint: .top, endPoint: .bottom))
+                            Image(nsImage: hub.loadImage("ghost_preview_full"))
+                                .resizable().interpolation(.high).scaledToFit().padding(4)
                         }
-                        .frame(width: 76, height: 76)
+                        .frame(width: 86, height: 98)
                         VStack(alignment: .leading, spacing: 6) {
                             Text(hub.primary?.record.name ?? "Chibi Ghost #1").font(.system(size: 16, weight: .semibold))
                             HStack(spacing: 6) {
-                                Circle().fill(status == "Patrolling" ? Color.green : (status == "Avoiding Typing Bar" ? Color.orange : Color.yellow))
+                                Circle().fill(model.stealthMode ? Color.purple : (status == "Patrolling" ? Color.green : (status == "Avoiding Typing Bar" ? Color.orange : Color.yellow)))
                                     .frame(width: 8, height: 8)
-                                Text(status).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
-                                Text("· \(hub.characters.count) on screen").font(.system(size: 12)).foregroundStyle(.tertiary)
+                                Text(model.stealthMode ? "Stealth (Hidden)" : status).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                                Text("· \(hub.characters.count) companion\(hub.characters.count == 1 ? "" : "s")").font(.system(size: 12)).foregroundStyle(.tertiary)
                             }
                             HStack(spacing: 6) {
                                 Button("Open Bot") { hub.primary?.openConnectedBot() }
                                 Button("Fire Burst") { hub.menuFireBurst(nil) }
                                 Button("Drop / Crash") { for c in hub.characters where !c.hidden { c.dropCrash() } }
                                 Button(store.patrolWalking ? "Pause" : "Walk") { store.patrolWalking.toggle() }
+                                Button(model.stealthMode ? "Show Ghost" : "Stealth Hide") { hub.setStealthMode(!model.stealthMode) }
                             }
                             .controlSize(.small)
                         }
@@ -2846,6 +3160,203 @@ struct ConnectBotTab: View {
     }
 }
 
+struct VaultTab: View {
+    @ObservedObject var model: HubModel
+    @ObservedObject var store: SettingsStore
+    var hub: AppHub
+
+    var body: some View {
+        let _ = model.vaultRefreshTick
+        let running = hub.runningRegularApps()
+        let runningIDs = Set(running.map { $0.bundleId })
+        let savedNotRunning = store.vaultApps.filter { !runningIDs.contains($0.bundleId) }
+
+        ScrollView {
+            VStack(spacing: 14) {
+                Card {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(model.vaultUnlocked ? Color.green.opacity(0.18) : Color.indigo.opacity(0.18))
+                            Image(systemName: model.vaultUnlocked ? "lock.open.fill" : "lock.shield.fill")
+                                .font(.system(size: 26))
+                                .foregroundStyle(model.vaultUnlocked ? .green : .indigo)
+                        }
+                        .frame(width: 54, height: 54)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(model.vaultUnlocked ? "Hidden Vault Unlocked (\(model.vaultSecondsLeft)s)" : "Hidden-Apps Vault · Locked")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text("\(store.vaultApps.count) app\(store.vaultApps.count == 1 ? "" : "s") in Vault · Double-click Ghost to hide, drop 3× in 10s to unlock.")
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                            if !model.vaultStatusNote.isEmpty {
+                                Text(model.vaultStatusNote).font(.system(size: 11)).foregroundStyle(.blue)
+                            }
+                        }
+                        Spacer()
+                    }
+                    HStack(spacing: 8) {
+                        Button("Hide Vault Apps Now") { hub.hideVaultApps(triggeredBy: hub.primary) }
+                            .disabled(store.vaultApps.isEmpty)
+                        if model.vaultUnlocked {
+                            Button("Lock Vault Now") { hub.lockVault() }
+                        }
+                        Spacer()
+                        Button(model.stealthMode ? "Show Ghost" : "Hide Ghost (Stealth)") {
+                            hub.setStealthMode(!model.stealthMode)
+                        }
+                    }
+                    .controlSize(.small)
+                }
+
+                Card {
+                    Text("Secret Gestures & Stealth").font(.system(size: 13, weight: .semibold))
+                    VStack(alignment: .leading, spacing: 5) {
+                        Label("Double-click Ghost → Instantly hides all Vault apps off-screen (zero Dock thumbnails).", systemImage: "hand.tap.fill")
+                        Label("Drop Ghost 3 times within 10 seconds → Opens the floating Vault Bar beside Ghost.", systemImage: "arrow.down.circle.fill")
+                        Label("Hide Ghost (Stealth) → Removes Ghost off-screen. Reopen from the menu bar icon (Vault stays locked until 3-drop unlock).", systemImage: "eye.slash.fill")
+                    }
+                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                    Divider().padding(.vertical, 2)
+                    Toggle("Auto-Hide Vault Apps When Minimized", isOn: $store.vaultAutoHideOnMinimize)
+                        .toggleStyle(.switch)
+                    Text("Automatically hides a Vault app into Ghost when its windows are minimized.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).padding(.top, -6)
+                    HStack {
+                        Text("Vault Bar Unlock Duration").frame(width: 170, alignment: .leading)
+                        Slider(value: $store.vaultUnlockSeconds, in: 10...60, step: 5)
+                        Text("\(Int(store.vaultUnlockSeconds))s").font(.system(size: 12).monospacedDigit()).frame(width: 40, alignment: .trailing)
+                    }
+                }
+
+                Card {
+                    HStack {
+                        Text("Apps in Hidden Vault").font(.system(size: 13, weight: .semibold))
+                        Spacer()
+                        Button("Refresh Running") { model.vaultRefreshTick += 1 }.controlSize(.small)
+                        Button("+ Add Any App…") { hub.addVaultAppViaPicker() }.controlSize(.small)
+                    }
+                    if running.isEmpty {
+                        Text("No regular running apps detected.").font(.system(size: 12)).foregroundStyle(.secondary)
+                    } else {
+                        VStack(spacing: 6) {
+                            ForEach(running, id: \.bundleId) { app in
+                                let inVault = store.isInVault(app.bundleId)
+                                HStack(spacing: 10) {
+                                    Image(nsImage: app.icon).resizable().frame(width: 22, height: 22)
+                                    Text(app.name).font(.system(size: 12.5))
+                                    if app.isHidden {
+                                        Text("Hidden").font(.system(size: 10, weight: .medium))
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(Capsule().fill(Color.indigo.opacity(0.2)))
+                                            .foregroundStyle(.indigo)
+                                    }
+                                    Spacer()
+                                    Toggle("", isOn: Binding(
+                                        get: { inVault },
+                                        set: { _ in store.toggleVaultApp(bundleId: app.bundleId, name: app.name, appPath: app.appPath) }
+                                    ))
+                                    .toggleStyle(.checkbox)
+                                    .labelsHidden()
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+
+                    if !savedNotRunning.isEmpty {
+                        Divider().padding(.vertical, 4)
+                        Text("Saved in Vault (Not Running)").font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
+                        ForEach(savedNotRunning) { rec in
+                            HStack(spacing: 10) {
+                                Image(nsImage: NSWorkspace.shared.icon(forFile: rec.appPath)).resizable().frame(width: 20, height: 20)
+                                Text(rec.name).font(.system(size: 12))
+                                Spacer()
+                                Button(role: .destructive) { store.removeVaultApp(rec.bundleId) } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(18)
+        }
+    }
+}
+
+struct VaultBarView: View {
+    @ObservedObject var model: HubModel
+    @ObservedObject var store = SettingsStore.shared
+    var hub: AppHub
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "lock.open.fill").foregroundStyle(.green)
+                Text("Hidden Vault").font(.system(size: 13, weight: .semibold)).foregroundStyle(.white)
+                Text("\(model.vaultSecondsLeft)s")
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(Capsule().fill(Color.green.opacity(0.25)))
+                    .foregroundStyle(.green)
+                Spacer()
+                Button("Lock Now") { hub.lockVault() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+            }
+
+            if store.vaultApps.isEmpty {
+                HStack {
+                    Text("No apps in Vault yet.").font(.system(size: 12)).foregroundStyle(.white.opacity(0.75))
+                    Spacer()
+                    Button("Open Vault Settings") {
+                        model.tab = 2
+                        hub.showSettings()
+                    }
+                    .controlSize(.mini)
+                }
+            } else {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(store.vaultApps) { rec in
+                            let running = NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == rec.bundleId }
+                            let icon = running?.icon ?? NSWorkspace.shared.icon(forFile: rec.appPath)
+                            Button {
+                                hub.unhideVaultApp(rec)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(nsImage: icon).resizable().frame(width: 24, height: 24)
+                                    Text(rec.name).font(.system(size: 12.5, weight: .medium)).foregroundStyle(.white)
+                                    Spacer()
+                                    Text(running == nil ? "Launch" : (running!.isHidden ? "Unhide" : "Show"))
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .padding(.horizontal, 7).padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.white.opacity(0.14)))
+                                        .foregroundStyle(.white.opacity(0.9))
+                                }
+                                .padding(.horizontal, 10).padding(.vertical, 6)
+                                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.08)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(red: 0.11, green: 0.12, blue: 0.15).opacity(0.94))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.white.opacity(0.16), lineWidth: 1)
+        )
+    }
+}
+
 struct CharactersTab: View {
     @ObservedObject var model: HubModel
     @ObservedObject var store: SettingsStore
@@ -2880,7 +3391,7 @@ struct CharacterRow: View {
 
     var portrait: NSImage {
         if rec.kind == "custom", let img = CharacterRecord.loadCustomImage(rec) { return img }
-        return hub.loadImage("part_head")
+        return hub.loadImage("ghost_preview_full")
     }
 
     var liveStatus: String {
@@ -2895,7 +3406,7 @@ struct CharacterRow: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.gray.opacity(0.15))
                     Image(nsImage: portrait).resizable().interpolation(.high).scaledToFit().padding(4)
                 }
-                .frame(width: 52, height: 52)
+                .frame(width: 54, height: 60)
                 VStack(alignment: .leading, spacing: 4) {
                     TextField("Name", text: $rec.name).textFieldStyle(.roundedBorder).frame(maxWidth: 220)
                     Text("\(rec.kind == "custom" ? "Imported PNG" : "Rigged Chibi Ghost") · \(liveStatus)")
