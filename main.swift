@@ -100,7 +100,9 @@ enum GrokBot {
 
 // MARK: - Rigged 2D Pose
 
-enum PetState { case walking, idle, dragging, falling, crashed, recovering }
+enum PetState { case walking, idle, checking, alert, shooting, dragging, falling, crashed, recovering }
+
+enum CheckKind { case edge, random }
 
 enum RigPart: String, CaseIterable {
     case head = "part_head"
@@ -132,6 +134,54 @@ struct RigPose {
     var headBob: CGFloat = 0
     var hipDrop: CGFloat = 0      // positive moves hips DOWN from neutral passing height
     var idleBreathY: CGFloat = 0  // positive moves torso UP slightly during idle breathing
+
+    // v6: rifle recoil kick (rig units backward, opposite facing)
+    var gunRecoilBack: CGFloat = 0
+
+    // v6: cursor tracking eyes (alpha 0 = normal grumpy eyes)
+    var eyeTrack: CGFloat = 0
+    var pupilX: CGFloat = 0       // local (unmirrored) look direction, -1...1, +x = facing direction
+    var pupilY: CGFloat = 0       // +y = up
+
+    // v6: muzzle flash intensity 0...1
+    var muzzleFlash: CGFloat = 0
+}
+
+// MARK: - Shot particles (view coordinates, points, Y-up)
+
+struct TracerFX { var x: CGFloat; var y: CGFloat; var vx: CGFloat; var vy: CGFloat; var angle: CGFloat; var length: CGFloat; var life: CGFloat; var maxLife: CGFloat }
+struct ShellFX { var x: CGFloat; var y: CGFloat; var vx: CGFloat; var vy: CGFloat; var rot: CGFloat; var vr: CGFloat; var life: CGFloat }
+struct SmokeFX { var x: CGFloat; var y: CGFloat; var vx: CGFloat; var vy: CGFloat; var r: CGFloat; var life: CGFloat; var maxLife: CGFloat }
+
+struct ShotEffects {
+    var tracers: [TracerFX] = []
+    var shells: [ShellFX] = []
+    var smoke: [SmokeFX] = []
+    var isEmpty: Bool { tracers.isEmpty && shells.isEmpty && smoke.isEmpty }
+
+    mutating func step(_ dt: CGFloat) {
+        for i in tracers.indices {
+            tracers[i].x += tracers[i].vx * dt
+            tracers[i].y += tracers[i].vy * dt
+            tracers[i].life -= dt
+        }
+        tracers.removeAll { $0.life <= 0 }
+        for i in shells.indices {
+            shells[i].vy -= 900 * dt
+            shells[i].x += shells[i].vx * dt
+            shells[i].y += shells[i].vy * dt
+            shells[i].rot += shells[i].vr * dt
+            shells[i].life -= dt
+        }
+        shells.removeAll { $0.life <= 0 }
+        for i in smoke.indices {
+            smoke[i].x += smoke[i].vx * dt
+            smoke[i].y += smoke[i].vy * dt
+            smoke[i].r += 5.5 * dt
+            smoke[i].life -= dt
+        }
+        smoke.removeAll { $0.life <= 0 }
+    }
 }
 
 // MARK: - Pet view (30fps CoreGraphics articulated puppet renderer)
@@ -148,6 +198,10 @@ final class PetView: NSView {
     var shakeX: CGFloat = 0
 
     var headroom: CGFloat = 0
+    /// Character square side in points (window is wider/taller than this for effect padding).
+    var rigSide: CGFloat = 140
+    var padX: CGFloat = 0
+    var effects = ShotEffects()
 
     var onSingleClick: (() -> Void)?
     var onDoubleClick: (() -> Void)?
@@ -164,27 +218,33 @@ final class PetView: NSView {
     override var isFlipped: Bool { false }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    /// Only Ghost's body square is clickable; transparent effect padding passes clicks through.
+    var bodyRect: NSRect {
+        NSRect(x: padX, y: 0, width: rigSide, height: rigSide + headroom)
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
-        return bounds.contains(local) ? self : nil
+        return bodyRect.contains(local) ? self : nil
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.interpolationQuality = .high
 
-        let side = bounds.width
+        let side = rigSide
         let scale = side / PetView.rigCanvas
+        let cxMid = padX + side / 2
 
         ctx.saveGState()
-        ctx.translateBy(x: bounds.midX + shakeX, y: bob)
+        ctx.translateBy(x: cxMid + shakeX, y: bob)
         ctx.rotate(by: tilt)
         ctx.scaleBy(x: (facingLeft ? -1 : 1) * squashX, y: squashY)
-        ctx.translateBy(x: -bounds.midX, y: 0)
+        ctx.translateBy(x: -cxMid, y: 0)
 
         if pose.crashed {
             if let crashImg = parts[.crash] {
-                let rect = NSRect(x: 0, y: 0, width: side, height: side)
+                let rect = NSRect(x: padX, y: 0, width: side, height: side)
                 crashImg.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0,
                               respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
             }
@@ -197,7 +257,7 @@ final class PetView: NSView {
         // Ground line (cy = 446) sits at y = 2pt above window bottom.
         let groundOffsetPt: CGFloat = 2.0
         func toCG(_ cx: CGFloat, _ cy: CGFloat) -> CGPoint {
-            CGPoint(x: cx * scale, y: (PetView.groundY - cy) * scale + groundOffsetPt)
+            CGPoint(x: padX + cx * scale, y: (PetView.groundY - cy) * scale + groundOffsetPt)
         }
 
         func drawPart(_ part: RigPart, cx: CGFloat, cy: CGFloat, angleDeg: CGFloat) {
@@ -246,16 +306,171 @@ final class PetView: NSView {
         let hd = childPos(-2, -80)
         drawPart(pose.blinking ? .headBlink : .head, cx: hd.0, cy: hd.1 - pose.headBob, angleDeg: pose.headTiltDeg)
 
-        // 6. Front arm + rifle
+        // 5b. Cursor-tracking googly eyes, drawn over the skull mask's two eye sockets
+        if pose.eyeTrack > 0.01 && !pose.blinking {
+            drawTrackingEyes(in: ctx, headCX: hd.0, headCY: hd.1 - pose.headBob, headTilt: pose.headTiltDeg, toCG: toCG, scale: scale)
+        }
+
+        // 6. Front arm + rifle (recoil kicks it backward, opposite the facing direction)
         let fa = childPos(-56, -67)
-        drawPart(.armGun, cx: fa.0, cy: fa.1, angleDeg: pose.frontArmDeg)
+        let gunCX = fa.0 - pose.gunRecoilBack
+        let gunCY = fa.1
+        drawPart(.armGun, cx: gunCX, cy: gunCY, angleDeg: pose.frontArmDeg)
+
+        // 7. Muzzle flash at the calibrated barrel tip
+        let muz = PetView.muzzleRig(gunCX: gunCX, gunCY: gunCY, armDeg: pose.frontArmDeg)
+        if pose.muzzleFlash > 0.01 {
+            drawMuzzleFlash(in: ctx, at: toCG(muz.x, muz.y), dir: muz.dir, scale: scale, intensity: pose.muzzleFlash)
+        }
 
         ctx.restoreGState()
+
+        // 8. Shell casings, tracers and smoke live in unmirrored view coordinates
+        drawShotEffects(in: ctx)
+    }
+
+    // MARK: v6 calibration (measured from part_head.png 272x406 and part_arm_gun.png 122x314)
+
+    /// Eye sockets in part_head.png pixels (image y-down): center x, y, width, height.
+    static let eyeSockets: [(CGFloat, CGFloat, CGFloat, CGFloat)] = [
+        (105.0, 156.0, 49.0, 25.0),
+        (174.5, 151.5, 40.0, 22.0),
+    ]
+    static let headImageCenter: (CGFloat, CGFloat) = (136.0, 203.0)
+    /// Barrel tip in part_arm_gun.png pixels, and image center (pivot).
+    static let muzzlePixel: (CGFloat, CGFloat) = (108.5, 308.0)
+    static let gunImageCenter: (CGFloat, CGFloat) = (61.0, 157.0)
+    /// Barrel axis points down, tilted 21.4 deg toward +x.
+    static let barrelTiltDeg: CGFloat = 21.4
+
+    /// Rotate a Y-down rig vector by a visual CCW angle (matches part rotation sign).
+    static func rotDown(_ x: CGFloat, _ y: CGFloat, _ deg: CGFloat) -> (CGFloat, CGFloat) {
+        let a = deg * .pi / 180
+        return (x * cos(a) + y * sin(a), -x * sin(a) + y * cos(a))
+    }
+
+    /// Muzzle position in rig space (Y-down) and barrel direction (Y-down unit vector).
+    static func muzzleRig(gunCX: CGFloat, gunCY: CGFloat, armDeg: CGFloat) -> (x: CGFloat, y: CGFloat, dir: (CGFloat, CGFloat)) {
+        let ox = muzzlePixel.0 - gunImageCenter.0
+        let oy = muzzlePixel.1 - gunImageCenter.1
+        let r = rotDown(ox, oy, armDeg)
+        let t = barrelTiltDeg * .pi / 180
+        let d = rotDown(sin(t), cos(t), armDeg)
+        return (gunCX + r.0, gunCY + r.1, d)
+    }
+
+    /// Arm angle that points the barrel at `pitch` degrees above horizontal (forward).
+    static func armAngle(forPitch pitch: CGFloat) -> CGFloat {
+        pitch + 90 - barrelTiltDeg
+    }
+
+    private func drawTrackingEyes(in ctx: CGContext, headCX: CGFloat, headCY: CGFloat, headTilt: CGFloat,
+                                  toCG: (CGFloat, CGFloat) -> CGPoint, scale: CGFloat) {
+        let alpha = max(0, min(1, pose.eyeTrack))
+        for (ex, ey, ew, eh) in PetView.eyeSockets {
+            let off = PetView.rotDown(ex - PetView.headImageCenter.0, ey - PetView.headImageCenter.1, headTilt)
+            let c = toCG(headCX + off.0, headCY + off.1)
+            ctx.saveGState()
+            ctx.translateBy(x: c.x, y: c.y)
+            ctx.rotate(by: headTilt * .pi / 180)
+            let w = ew * scale, h = eh * scale
+            let socket = CGRect(x: -w / 2, y: -h / 2, width: w, height: h)
+            ctx.setFillColor(NSColor(calibratedRed: 0.98, green: 0.98, blue: 0.97, alpha: alpha).cgColor)
+            ctx.fillEllipse(in: socket)
+            ctx.setStrokeColor(NSColor(calibratedWhite: 0.08, alpha: alpha).cgColor)
+            ctx.setLineWidth(max(0.8, 3.0 * scale))
+            ctx.strokeEllipse(in: socket.insetBy(dx: 0.4, dy: 0.4))
+
+            let pr = h * 0.31
+            let maxX = max(0, w / 2 - pr - 1.2 * scale)
+            let maxY = max(0, h / 2 - pr - 1.0 * scale)
+            let px = pose.pupilX * maxX
+            let py = pose.pupilY * maxY
+            ctx.setFillColor(NSColor(calibratedRed: 0.36, green: 0.23, blue: 0.13, alpha: alpha).cgColor)
+            ctx.fillEllipse(in: CGRect(x: px - pr, y: py - pr, width: pr * 2, height: pr * 2))
+            let hr = pr * 0.32
+            ctx.setFillColor(NSColor(calibratedWhite: 1, alpha: 0.92 * alpha).cgColor)
+            ctx.fillEllipse(in: CGRect(x: px - pr * 0.4 - hr, y: py + pr * 0.4 - hr, width: hr * 2, height: hr * 2))
+            ctx.restoreGState()
+        }
+    }
+
+    private func drawMuzzleFlash(in ctx: CGContext, at p: CGPoint, dir: (CGFloat, CGFloat), scale: CGFloat, intensity: CGFloat) {
+        // dir is Y-down; convert to Y-up view direction
+        let dx = dir.0, dy = -dir.1
+        let px = -dy, py = dx
+        let k = scale * 2.2 * (0.8 + 0.2 * intensity)
+        ctx.saveGState()
+        func star(len: CGFloat, wid: CGFloat, back: CGFloat, color: NSColor) {
+            let path = CGMutablePath()
+            path.move(to: CGPoint(x: p.x + px * wid * 0.5, y: p.y + py * wid * 0.5))
+            path.addLine(to: CGPoint(x: p.x + dx * len, y: p.y + dy * len))
+            path.addLine(to: CGPoint(x: p.x - px * wid * 0.5, y: p.y - py * wid * 0.5))
+            path.addLine(to: CGPoint(x: p.x - dx * back, y: p.y - dy * back))
+            // side spikes for a starburst
+            path.closeSubpath()
+            ctx.addPath(path)
+            ctx.setFillColor(color.cgColor)
+            ctx.fillPath()
+        }
+        // side spikes
+        for s: CGFloat in [-1, 1] {
+            let spike = CGMutablePath()
+            let base = CGPoint(x: p.x + dx * 3 * k, y: p.y + dy * 3 * k)
+            spike.move(to: CGPoint(x: base.x + dx * 3 * k, y: base.y + dy * 3 * k))
+            spike.addLine(to: CGPoint(x: base.x + px * s * 13 * k, y: base.y + py * s * 13 * k))
+            spike.addLine(to: CGPoint(x: base.x - dx * 3 * k, y: base.y - dy * 3 * k))
+            spike.closeSubpath()
+            ctx.addPath(spike)
+            ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.18, alpha: 0.95).cgColor)
+            ctx.fillPath()
+        }
+        star(len: 24 * k, wid: 11 * k, back: 5 * k, color: NSColor(calibratedRed: 1.0, green: 0.62, blue: 0.12, alpha: 0.95))
+        star(len: 17 * k, wid: 6 * k, back: 3 * k, color: NSColor(calibratedRed: 1.0, green: 0.95, blue: 0.62, alpha: 1))
+        let r = 6.5 * k
+        ctx.setFillColor(NSColor(calibratedRed: 1, green: 0.99, blue: 0.88, alpha: 1).cgColor)
+        ctx.fillEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
+        ctx.restoreGState()
+    }
+
+    private func drawShotEffects(in ctx: CGContext) {
+        for t in effects.tracers {
+            let a = max(0, min(1, t.life / t.maxLife))
+            let tail = CGPoint(x: t.x - cos(t.angle) * t.length, y: t.y - sin(t.angle) * t.length)
+            let head = CGPoint(x: t.x, y: t.y)
+            ctx.saveGState()
+            ctx.setLineCap(.round)
+            ctx.setStrokeColor(NSColor(calibratedRed: 1.0, green: 0.7, blue: 0.2, alpha: 0.55 * a).cgColor)
+            ctx.setLineWidth(4.2)
+            ctx.move(to: tail); ctx.addLine(to: head); ctx.strokePath()
+            ctx.setStrokeColor(NSColor(calibratedRed: 1.0, green: 0.97, blue: 0.75, alpha: 0.95 * a).cgColor)
+            ctx.setLineWidth(1.8)
+            ctx.move(to: tail); ctx.addLine(to: head); ctx.strokePath()
+            ctx.restoreGState()
+        }
+        for s in effects.shells {
+            let a = max(0, min(1, s.life / 0.25))
+            ctx.saveGState()
+            ctx.translateBy(x: s.x, y: s.y)
+            ctx.rotate(by: s.rot)
+            let r = CGRect(x: -1.6, y: -3.4, width: 3.2, height: 6.8)
+            ctx.setFillColor(NSColor(calibratedRed: 0.95, green: 0.78, blue: 0.28, alpha: a).cgColor)
+            ctx.fill(r)
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.45, green: 0.32, blue: 0.08, alpha: a).cgColor)
+            ctx.setLineWidth(0.7)
+            ctx.stroke(r)
+            ctx.restoreGState()
+        }
+        for p in effects.smoke {
+            let a = max(0, min(1, p.life / p.maxLife)) * 0.55
+            ctx.setFillColor(NSColor(calibratedWhite: 0.82, alpha: a).cgColor)
+            ctx.fillEllipse(in: CGRect(x: p.x - p.r, y: p.y - p.r, width: p.r * 2, height: p.r * 2))
+        }
     }
 
     private func drawOrbitingStars(in ctx: CGContext, side: CGFloat, phase: CGFloat) {
         // Head in ghost_crash.png sits around (0.64 * side, 0.44 * side) in Y-up coordinates
-        let centerX = side * 0.65
+        let centerX = padX + side * 0.65
         let centerY = side * 0.61
         let rx = side * 0.16
         let ry = side * 0.055
@@ -334,7 +549,7 @@ final class PetView: NSView {
             onDragBegan?()
         }
         if didDrag {
-            onDragMoved?(NSPoint(x: downOrigin.x + dx, y: downOrigin.y + dy))
+            onDragMoved?(NSPoint(x: dx, y: dy))
         }
     }
 
@@ -411,6 +626,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // Drag tracking
     var lastDragPoint: NSPoint = .zero
+    var dragAnchor: NSPoint = .zero
     var lastDragTime: TimeInterval = 0
     var dragVX: CGFloat = 0
     var dragVY: CGFloat = 0
@@ -434,11 +650,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var headroom: CGFloat { size * 0.28 }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Log.write("GhostBot v5 launched (fluid 30fps rigged 2D chibi Ghost, zero-hop click)")
+        Log.write("GhostBot v6 launched (stop-check-turn patrol, cursor tracking eyes & aim, shoot bursts)")
         let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         pos = NSPoint(x: vf.maxX - size - 8, y: vf.minY)
 
-        panel = NSPanel(contentRect: NSRect(origin: pos, size: NSSize(width: size, height: size + headroom)),
+        panel = NSPanel(contentRect: NSRect(origin: NSPoint(x: pos.x - padX, y: pos.y), size: NSSize(width: size + padX * 2, height: size + headroom + padTop)),
                         styleMask: [.borderless, .nonactivatingPanel],
                         backing: .buffered, defer: false)
         panel.isOpaque = false
@@ -453,8 +669,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.ignoresMouseEvents = false
         panel.acceptsMouseMovedEvents = true
 
-        pet = PetView(frame: NSRect(x: 0, y: 0, width: size, height: size + headroom))
+        pet = PetView(frame: NSRect(x: 0, y: 0, width: size + padX * 2, height: size + headroom + padTop))
         pet.headroom = headroom
+        pet.rigSide = size
+        pet.padX = padX
         pet.autoresizingMask = [.width, .height]
         for part in RigPart.allCases {
             pet.parts[part] = loadImage(part.rawValue)
@@ -496,6 +714,152 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return panel?.screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     }
 
+
+    // MARK: v6 behavior variables
+
+    let padX: CGFloat = 120
+    let padTop: CGFloat = 70
+
+    var legSwingBlend: CGFloat = 0
+    var walkClockActive = false
+
+    // stop / check / turn
+    var checkKind: CheckKind = .edge
+    var checkDur: CGFloat = 1.6
+    var turnedInCheck = false
+    var randomPauseIn: CGFloat = 10
+    var patrolClock: CGFloat = 0
+    var wantRandomPause = false
+    var settleTime: CGFloat = 0
+
+    // cursor proximity
+    var cursorDist: CGFloat = 9999
+    var cursorDX: CGFloat = 0
+    var cursorDY: CGFloat = 0
+    var cursorAwayTime: CGFloat = 0
+    var aimBlend: CGFloat = 0
+    var aimPitch: CGFloat = 0
+    var eyeBlend: CGFloat = 0
+    var pupilX: CGFloat = 0
+    var pupilY: CGFloat = 0
+
+    // shooting
+    var nextShotIn: CGFloat = 20
+    var shotClock: CGFloat = 0
+    var fireRequested = false
+    var shootT: CGFloat = 0
+    var shootPitch: CGFloat = 0
+    var shotsFired = 0
+    var shotPendingSpawn = false
+    var flashLeft: CGFloat = 0
+    var recoil: CGFloat = 0
+    var recoilVel: CGFloat = 0
+    var smokeEmitClock: CGFloat = 0
+    var resumeAfterShotPaused = false
+
+    func approach(_ v: CGFloat, _ target: CGFloat, _ dt: CGFloat, tau: CGFloat) -> CGFloat {
+        v + (target - v) * (1 - exp(-dt / max(tau, 0.001)))
+    }
+
+    func placePanel() {
+        panel.setFrameOrigin(NSPoint(x: pos.x - padX, y: pos.y))
+    }
+
+    var onGroundBehavior: Bool {
+        switch state {
+        case .walking, .idle, .checking, .alert, .shooting: return true
+        default: return false
+        }
+    }
+
+    func beginCheck(_ kind: CheckKind) {
+        state = .checking
+        stateTime = 0
+        checkKind = kind
+        checkDur = CGFloat.random(in: 1.2...2.2)
+        turnedInCheck = false
+        currentSpeed = 0
+        settleTime = 0
+        wantRandomPause = false
+        Log.write("check start kind=\(kind) dur=\(String(format: "%.2f", checkDur)) x=\(Int(pos.x)) facingLeft=\(pet.facingLeft)")
+    }
+
+    func beginShooting() {
+        state = .shooting
+        stateTime = 0
+        shootT = 0
+        shotsFired = 0
+        shootPitch = CGFloat.random(in: -25...35)
+        fireRequested = false
+        currentSpeed = 0
+        resumeAfterShotPaused = paused
+        Log.write("fire burst start pitch=\(Int(shootPitch)) facingLeft=\(pet.facingLeft)")
+    }
+
+    func resumePatrol() {
+        if paused { enterIdle() } else { enterWalking() }
+    }
+
+    /// Head center in global screen coordinates.
+    func headScreenPoint() -> NSPoint {
+        let scale = size / PetView.rigCanvas
+        // head pivot ~ cy 238 in rig space (neutral), ground line 2pt above window bottom
+        let y = pos.y + (PetView.groundY - 238) * scale + 2
+        return NSPoint(x: pos.x + size * 0.5, y: y)
+    }
+
+    /// Muzzle in view coordinates plus barrel direction angle (screen radians, Y-up).
+    func muzzleInView(pose: RigPose) -> (p: CGPoint, angle: CGFloat) {
+        let scale = size / PetView.rigCanvas
+        let hipY = (PetView.groundY - PetView.legLen) + pose.hipDrop - pose.idleBreathY
+        let tx: CGFloat = 258.0
+        let ty: CGFloat = hipY - 17.0
+        let rad = -pose.torsoLeanDeg * .pi / 180
+        let dx: CGFloat = -56, dy: CGFloat = -67
+        let gx = tx + dx * cos(rad) - dy * sin(rad) - pose.gunRecoilBack
+        let gy = ty + dx * sin(rad) + dy * cos(rad)
+        let m = PetView.muzzleRig(gunCX: gx, gunCY: gy, armDeg: pose.frontArmDeg)
+        var vx = padX + m.x * scale
+        let vy = (PetView.groundY - m.y) * scale + 2.0 + pet.bob
+        var dirX = m.dir.0
+        let dirY = -m.dir.1
+        if pet.facingLeft {
+            vx = padX + size - (vx - padX)
+            dirX = -dirX
+        }
+        return (CGPoint(x: vx, y: vy), atan2(dirY, dirX))
+    }
+
+    func spawnShot(pose: RigPose) {
+        let m = muzzleInView(pose: pose)
+        let a = m.angle
+        let fx = cos(a), fy = sin(a)
+        pet.effects.tracers.append(TracerFX(x: m.p.x + fx * 70, y: m.p.y + fy * 70, vx: fx * 1500, vy: fy * 1500,
+                                           angle: a, length: 64, life: 0.11, maxLife: 0.11))
+        let back: CGFloat = pet.facingLeft ? 1 : -1
+        for _ in 0..<1 {
+            pet.effects.shells.append(ShellFX(x: m.p.x - fx * 34, y: m.p.y - fy * 34 + 6,
+                                              vx: back * CGFloat.random(in: 55...95),
+                                              vy: CGFloat.random(in: 150...210),
+                                              rot: CGFloat.random(in: 0...6), vr: CGFloat.random(in: 14...24),
+                                              life: 0.85))
+        }
+        flashLeft = 2.0 / 30.0 + 0.001
+        recoil = 1
+        recoilVel = 0
+        Log.write("shot \(shotsFired) muzzle=(\(Int(m.p.x)),\(Int(m.p.y))) angle=\(Int(a * 180 / .pi))")
+    }
+
+    func updateClickThrough() {
+        let m = NSEvent.mouseLocation
+        let f = panel.frame
+        let local = NSPoint(x: m.x - f.minX, y: m.y - f.minY)
+        let over = pet.bodyRect.insetBy(dx: -2, dy: -2).contains(local)
+        let held = NSEvent.pressedMouseButtons != 0
+        let ignore = !(over || held || buttonHeld || state == .dragging)
+        if panel.ignoresMouseEvents != ignore { panel.ignoresMouseEvents = ignore }
+    }
+
     // MARK: state transitions
 
     func enterWalking() {
@@ -518,6 +882,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         slipped = false
         state = .dragging
         lastDragPoint = pos
+        dragAnchor = pos
         lastDragTime = ProcessInfo.processInfo.systemUptime
         dragVX = 0
         dragVY = 0
@@ -526,10 +891,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         vy = 0
     }
 
-    func moveDrag(to p: NSPoint) {
+    /// `d` is the cursor delta from the mouse-down point; pos is Ghost's character origin.
+    func moveDrag(to d: NSPoint) {
         if slipped { return }
         let now = ProcessInfo.processInfo.systemUptime
         let dt = CGFloat(max(now - lastDragTime, 0.001))
+        let p = NSPoint(x: dragAnchor.x + d.x, y: dragAnchor.y + d.y)
         let dx = p.x - lastDragPoint.x
         let dy = p.y - lastDragPoint.y
         dragVX = dragVX * 0.6 + (dx / dt) * 0.4
@@ -540,7 +907,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pos = p
         let vf = screenFrame()
         pos.y = max(vf.minY, pos.y)
-        panel.setFrameOrigin(pos)
+        placePanel()
 
         if totalDragDist > 1100 {
             slipped = true
@@ -631,79 +998,268 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let leftEdge = vf.minX + 8
         let rightEdge = vf.maxX - size - 8
 
+        // Cursor proximity (global mouse location needs no Accessibility permission)
+        let mouse = NSEvent.mouseLocation
+        let hp = headScreenPoint()
+        cursorDX = mouse.x - hp.x
+        cursorDY = mouse.y - hp.y
+        cursorDist = hypot(cursorDX, cursorDY)
+
+        if !pet.effects.isEmpty { pet.effects.step(dt) }
+
         switch state {
-        case .walking:
-            if paused { enterIdle(); break }
+        case .walking, .idle, .checking, .alert, .shooting:
+            pos.y += (ground - pos.y) * min(1, dt * 8)
             let dir: CGFloat = pet.facingLeft ? -1 : 1
-            let remaining = pet.facingLeft ? (pos.x - leftEdge) : (rightEdge - pos.x)
+            var remaining = pet.facingLeft ? (pos.x - leftEdge) : (rightEdge - pos.x)
 
-            var target = walkSpeed
-            if remaining < slowZone {
-                target = max(walkSpeed * 0.15, walkSpeed * remaining / slowZone)
-            }
-            if currentSpeed < target {
-                currentSpeed = min(target, currentSpeed + walkAccel * dt)
-            } else {
-                currentSpeed = max(target, currentSpeed - walkDecel * dt)
+            // ---- transitions into shooting / alert ----
+            if fireRequested && state != .shooting {
+                beginShooting()
             }
 
-            let stepDist = min(currentSpeed * dt, max(0, remaining))
-            pos.x += dir * stepDist
-            pos.y = ground
+            let cursorNear = cursorDist < 260
+            if state != .shooting {
+                if cursorNear {
+                    if state != .alert {
+                        Log.write("cursor near dist=\(Int(cursorDist)) -> alert")
+                        state = .alert
+                        stateTime = 0
+                        cursorAwayTime = 0
+                    }
+                } else if state == .alert {
+                    if cursorDist > 300 { cursorAwayTime += dt } else { cursorAwayTime = 0 }
+                    if cursorAwayTime > 0.6 {
+                        Log.write("cursor left -> resume patrol")
+                        cursorAwayTime = 0
+                        resumePatrol()
+                    }
+                }
+            }
 
-            var reachedEnd = false
-            if pet.facingLeft && pos.x <= leftEdge + 0.01 { pos.x = leftEdge; reachedEnd = true }
-            if !pet.facingLeft && pos.x >= rightEdge - 0.01 { pos.x = rightEdge; reachedEnd = true }
+            // ---- movement ----
+            var moving = false
+            switch state {
+            case .walking:
+                if paused { enterIdle(); break }
+                patrolClock += dt
+                if patrolClock >= randomPauseIn && remaining > 90 {
+                    wantRandomPause = true
+                }
+                // occasional random mid-patrol pause: decelerate smoothly to a full stop
+                if wantRandomPause {
+                    currentSpeed = max(0, currentSpeed - 240 * dt)
+                } else {
+                    var target = walkSpeed
+                    let brakeZone: CGFloat = 48
+                    if remaining < brakeZone {
+                        // decelerate to exactly 0 at the edge (no 15% crawl / glide)
+                        target = walkSpeed * max(0, remaining / brakeZone)
+                    }
+                    if currentSpeed < target {
+                        currentSpeed = min(target, currentSpeed + walkAccel * dt)
+                    } else {
+                        currentSpeed = max(target, currentSpeed - max(walkDecel, 220) * dt)
+                    }
+                }
+                var stepDist = min(currentSpeed * dt, max(0, remaining))
+                if currentSpeed < 0.5 { stepDist = 0 }
+                pos.x += dir * stepDist
+                pos.y = ground
+                walkPhase += stepDist / strideLength
+                if walkPhase > 2.0 * .pi { walkPhase -= 2.0 * .pi }
+                moving = stepDist > 0.001
 
-            // Continuous walk phase proportional to horizontal distance moved (zero foot skating!)
-            walkPhase += stepDist / strideLength
-            if walkPhase > 2.0 * .pi { walkPhase -= 2.0 * .pi }
+                remaining = pet.facingLeft ? (pos.x - leftEdge) : (rightEdge - pos.x)
+                let atEdge = remaining <= 0.75 || (remaining < 4 && currentSpeed < 5)
+                if atEdge {
+                    if pet.facingLeft { pos.x = max(pos.x, leftEdge) } else { pos.x = min(pos.x, rightEdge) }
+                    // if dropped outside the patrol bounds, clamp onto the edge
+                    if pet.facingLeft && pos.x < leftEdge { pos.x = leftEdge }
+                    if !pet.facingLeft && pos.x > rightEdge { pos.x = rightEdge }
+                    beginCheck(.edge)
+                } else if wantRandomPause && currentSpeed <= 0.5 {
+                    currentSpeed = 0
+                    beginCheck(.random)
+                }
 
-            let speedRatio = min(1.0, currentSpeed / walkSpeed)
-            let maxLegDeg: CGFloat = 29.0 * speedRatio
+            case .checking:
+                currentSpeed = 0
+                pos.y = ground
+                if stateTime >= checkDur {
+                    Log.write("check done -> walk facingLeft=\(pet.facingLeft)")
+                    patrolClock = 0
+                    randomPauseIn = CGFloat.random(in: 8...15)
+                    resumePatrol()
+                } else if checkKind == .edge && !turnedInCheck && stateTime >= checkDur - 0.25 {
+                    pet.facingLeft.toggle()
+                    turnedInCheck = true
+                    Log.write("edge turn -> facingLeft=\(pet.facingLeft)")
+                }
 
+            case .alert:
+                // smoothly stop walking, face the cursor
+                currentSpeed = max(0, currentSpeed - 260 * dt)
+                let stepDist = currentSpeed * dt
+                if stepDist > 0.001 {
+                    let r = max(0, remaining)
+                    let sd = min(stepDist, r)
+                    pos.x += dir * sd
+                    walkPhase += sd / strideLength
+                    moving = sd > 0.001
+                }
+                if abs(cursorDX) > 12 {
+                    let wantLeft = cursorDX < 0
+                    if pet.facingLeft != wantLeft {
+                        pet.facingLeft = wantLeft
+                        Log.write("alert turn facingLeft=\(wantLeft)")
+                    }
+                }
+
+            case .shooting:
+                currentSpeed = max(0, currentSpeed - 280 * dt)
+                let stepDist = currentSpeed * dt
+                if stepDist > 0.001 {
+                    let sd = min(stepDist, max(0, remaining))
+                    pos.x += dir * sd
+                    walkPhase += sd / strideLength
+                    moving = sd > 0.001
+                }
+                shootT += dt
+                // timeline: settle/raise 0.32s, 3 shots 0.16s apart, hold 0.45s, lower 0.3s
+                let firstShot: CGFloat = 0.34
+                if shotsFired < 3 && shootT >= firstShot + CGFloat(shotsFired) * 0.16 {
+                    shotsFired += 1
+                    shotPendingSpawn = true
+                }
+                let holdEnd = firstShot + 0.32 + 0.45
+                if shootT >= holdEnd + 0.30 {
+                    Log.write("fire burst done")
+                    shotClock = 0
+                    nextShotIn = CGFloat.random(in: 16...30)
+                    if resumeAfterShotPaused || paused { enterIdle() } else { enterWalking() }
+                }
+
+            case .idle:
+                currentSpeed = 0
+                if !paused { enterWalking() }
+
+            default:
+                break
+            }
+
+            // keep inside patrol bounds (never clamped into a stuck loop: edges trigger a check + turn)
+            if pos.x < leftEdge - 0.5 && pet.facingLeft && state == .walking { pos.x = leftEdge }
+            if pos.x > rightEdge + 0.5 && !pet.facingLeft && state == .walking { pos.x = rightEdge }
+
+            // ---- leg swing blend: legs always settle into a crisp neutral stance ----
+            let blendTarget: CGFloat = (state == .walking && moving) ? max(0.0, min(1.0, currentSpeed / walkSpeed)) : 0
+            legSwingBlend = approach(legSwingBlend, blendTarget, dt, tau: 0.085)
+            if state != .walking && currentSpeed <= 0.5 && legSwingBlend < 0.03 { legSwingBlend = 0 }
+            if legSwingBlend < 0.015 && blendTarget == 0 { legSwingBlend = 0 }
+            let b = legSwingBlend
+
+            let speedAmp = b
+            let maxLegDeg: CGFloat = 29.0 * speedAmp
             pose.frontLegDeg = sin(walkPhase) * maxLegDeg
             pose.backLegDeg = sin(walkPhase + .pi) * maxLegDeg
-
-            // Natural foot lift during forward swing
-            pose.frontLegLift = max(0, cos(walkPhase)) * 14.0 * speedRatio
-            pose.backLegLift = max(0, cos(walkPhase + .pi)) * 14.0 * speedRatio
-
-            // Ground-locked IK hip height: planted foot stays locked to ground baseline every frame!
+            pose.frontLegLift = max(0, cos(walkPhase)) * 14.0 * speedAmp
+            pose.backLegLift = max(0, cos(walkPhase + .pi)) * 14.0 * speedAmp
             let frontReach = cos(pose.frontLegDeg * .pi / 180.0) * PetView.legLen - pose.frontLegLift
             let backReach = cos(pose.backLegDeg * .pi / 180.0) * PetView.legLen - pose.backLegLift
             pose.hipDrop = max(0, PetView.legLen - max(frontReach, backReach))
 
-            // Forward lean, secondary-motion head lag, counter-swinging arms
-            pose.torsoLeanDeg = -3.2 * speedRatio
+            pose.torsoLeanDeg = -3.2 * speedAmp
             let hCos = cos(walkPhase - 0.35)
-            pose.headBob = (hCos * hCos) * 4.0 * speedRatio
-            pose.headTiltDeg = pose.torsoLeanDeg * 0.55 + sin(walkPhase * 2.0 - 0.4) * 2.0 * speedRatio
-            pose.frontArmDeg = sin(walkPhase + .pi) * 12.0 * speedRatio
-            pose.backArmDeg = sin(walkPhase) * 18.0 * speedRatio
+            let walkHeadBob = (hCos * hCos) * 4.0 * speedAmp
+            let walkHeadTilt = pose.torsoLeanDeg * 0.55 + sin(walkPhase * 2.0 - 0.4) * 2.0 * speedAmp
+            let walkFrontArm = sin(walkPhase + .pi) * 12.0 * speedAmp
+            let walkBackArm = sin(walkPhase) * 18.0 * speedAmp
 
-            if reachedEnd {
-                state = .idle
-                stateTime = 0
-                endPause = true
-                currentSpeed = 0
+            // idle breathing fades in as the legs settle
+            let still = 1 - b
+            let br = sin(breathPhase * 2.2)
+            pose.idleBreathY = (br * 0.5 + 0.5) * 5.2 * still
+            pose.headBob = walkHeadBob + (sin(breathPhase * 2.2 - 0.4) * 0.5 + 0.5) * 2.0 * still
+            pose.headTiltDeg = walkHeadTilt
+            pose.frontArmDeg = walkFrontArm + br * 1.6 * still
+            pose.backArmDeg = walkBackArm - br * 2.0 * still
+
+            // ---- checking: cute look left / right head tilt ----
+            if state == .checking {
+                let u = min(1, stateTime / max(0.3, checkDur - 0.25))
+                // two glances: one way, then the other
+                let glance = sin(u * 2.0 * .pi)
+                pose.headTiltDeg += glance * 9.0
             }
 
-        case .idle:
-            pos.y += (ground - pos.y) * min(1, dt * 8)
-            // Gentle breathing bob (~1.5pt at 140pt scale -> ~5.5px in 512-space)
-            let b = sin(breathPhase * 2.2)
-            pose.idleBreathY = (b * 0.5 + 0.5) * 5.2
-            pose.headBob = (sin(breathPhase * 2.2 - 0.4) * 0.5 + 0.5) * 2.0
-            pose.frontArmDeg = b * 1.6
-            pose.backArmDeg = -b * 2.0
-            if endPause {
-                if stateTime >= 0.85 {
-                    pet.facingLeft.toggle()
-                    if paused { enterIdle() } else { enterWalking() }
+            // ---- alert: face cursor, aim rifle, tracking eyes ----
+            let forwardDX = pet.facingLeft ? -cursorDX : cursorDX
+            var targetPitch = atan2(cursorDY, max(abs(forwardDX), 1)) * 180 / .pi
+            if forwardDX < 0 { targetPitch = cursorDY > 0 ? 45 : -35 }
+            targetPitch = max(-35, min(45, targetPitch))
+
+            var aimTarget: CGFloat = 0
+            var eyeTarget: CGFloat = 0
+            var pitchTarget = aimPitch
+            if state == .alert {
+                aimTarget = 1
+                eyeTarget = 1
+                pitchTarget = targetPitch
+            } else if state == .shooting {
+                let firstShot: CGFloat = 0.34
+                let holdEnd = firstShot + 0.32 + 0.45
+                if shootT < holdEnd {
+                    aimTarget = 1
+                } else {
+                    aimTarget = 0
                 }
-            } else if !paused {
-                enterWalking()
+                pitchTarget = shootPitch
+                // raise starts after a brief settle
+                if shootT < 0.12 { aimTarget = 0 }
+            }
+            aimBlend = approach(aimBlend, aimTarget, dt, tau: 0.09)
+            if abs(aimBlend - aimTarget) < 0.01 { aimBlend = aimTarget }
+            aimPitch = approach(aimPitch, pitchTarget, dt, tau: 0.08)
+            eyeBlend = approach(eyeBlend, eyeTarget, dt, tau: 0.10)
+            if eyeTarget == 0 && eyeBlend < 0.02 { eyeBlend = 0 }
+
+            // recoil spring
+            recoilVel += (-recoil * 260 - recoilVel * 16) * dt
+            recoil += recoilVel * dt
+            if recoil < 0 { recoil = 0; recoilVel = 0 }
+
+            if aimBlend > 0.001 {
+                let aimArm = PetView.armAngle(forPitch: aimPitch) - 12 * recoil
+                pose.frontArmDeg = pose.frontArmDeg * (1 - aimBlend) + aimArm * aimBlend
+                pose.gunRecoilBack = 4 * recoil * aimBlend
+                let aimHead = -aimPitch * 0.14
+                pose.headTiltDeg = pose.headTiltDeg * (1 - aimBlend) + aimHead * aimBlend
+                // alert stance: tiny attentive lean back
+                if state == .alert { pose.torsoLeanDeg += 1.5 * aimBlend }
+            }
+
+            // pupils look toward the cursor (local coords: +x = facing direction)
+            let llen = max(hypot(forwardDX, cursorDY), 0.001)
+            let ptx = forwardDX / llen
+            let pty = cursorDY / llen
+            pupilX = approach(pupilX, ptx, dt, tau: 0.07)
+            pupilY = approach(pupilY, pty, dt, tau: 0.07)
+            pose.eyeTrack = eyeBlend
+            pose.pupilX = pupilX
+            pose.pupilY = pupilY
+
+            if flashLeft > 0 {
+                pose.muzzleFlash = 1
+                flashLeft -= dt
+            }
+
+            // random shot scheduling while patrolling
+            if state == .walking && !paused && !wantRandomPause {
+                shotClock += dt
+                if shotClock >= nextShotIn && remaining > 80 && cursorDist > 320 {
+                    beginShooting()
+                }
             }
 
         case .dragging:
@@ -818,14 +1374,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         pos.x = max(vf.minX - size * 0.05, min(pos.x, vf.maxX - size * 0.95))
 
+        if shotPendingSpawn {
+            shotPendingSpawn = false
+            spawnShot(pose: pose)
+            pose.muzzleFlash = 1
+            recoil = 1
+            pose.gunRecoilBack = 4 * aimBlend
+            let aimArm = PetView.armAngle(forPitch: aimPitch) - 12 * recoil
+            pose.frontArmDeg = pose.frontArmDeg * (1 - aimBlend) + aimArm * aimBlend
+        }
+
+        // cartoon smoke wisp from the barrel during the post-burst hold
+        if state == .shooting && shotsFired >= 3 {
+            let holdEnd = 0.34 + 0.32 + 0.45
+            if shootT < holdEnd + 0.1 {
+                smokeEmitClock += dt
+                if smokeEmitClock >= 0.07 {
+                    smokeEmitClock = 0
+                    let m = muzzleInView(pose: pose)
+                    let fx = cos(m.angle), fy = sin(m.angle)
+                    pet.effects.smoke.append(SmokeFX(x: m.p.x + fx * 4, y: m.p.y + fy * 4,
+                                                     vx: fx * 8 + CGFloat.random(in: -4...4), vy: 22 + CGFloat.random(in: 0...8),
+                                                     r: 2.2, life: 0.7, maxLife: 0.7))
+                }
+            }
+        }
+
+        // leaving ground behaviors (drag / fall / crash) clears aim & tracking smoothly enough
+        if !onGroundBehavior {
+            aimBlend = 0
+            eyeBlend = 0
+            fireRequested = false
+            shotPendingSpawn = false
+            flashLeft = 0
+        }
+
         pet.pose = pose
+        pet.effects = pet.effects
         pet.bob = bob
         pet.tilt = tilt
         pet.squashX = sx
         pet.squashY = sy
         pet.shakeX = shake
-        panel.setFrameOrigin(pos)
+        placePanel()
         pet.needsDisplay = true
+        updateClickThrough()
     }
 
     // MARK: clicks (zero-hop preserved)
@@ -853,6 +1446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(item("Open Grok Bot", #selector(menuOpenGrok)))
         m.addItem(item("Drop / Crash", #selector(menuDropCrash)))
         m.addItem(item("Walk / Pause", #selector(menuTogglePause)))
+        m.addItem(item("Fire Burst", #selector(menuFireBurst)))
         m.addItem(.separator())
         m.addItem(item("Quit GhostBot", #selector(menuQuit)))
         return m
@@ -887,6 +1481,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         paused.toggle()
         Log.write("paused=\(paused)")
         if paused { enterIdle() } else { enterWalking() }
+    }
+
+    @objc func menuFireBurst() {
+        Log.write("menu Fire Burst state=\(state)")
+        switch state {
+        case .dragging, .falling, .crashed, .recovering, .shooting: return
+        default: fireRequested = true
+        }
     }
 
     @objc func menuQuit() {
