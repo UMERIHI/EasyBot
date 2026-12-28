@@ -34,7 +34,6 @@ enum GrokBot {
         NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
     }
 
-    /// Brings Grok Bot to the foreground (launches it if it is not running). No Accessibility needed.
     @discardableResult
     static func activateGrokBot() -> Bool {
         if let app = running() {
@@ -59,8 +58,6 @@ enum GrokBot {
         return false
     }
 
-    /// Opens the Main chat through the grokbot:// deep link, then explicitly brings Grok Bot
-    /// to the foreground. Falls back to launching the app. Never moves or animates Ghost.
     @discardableResult
     static func openMainChat() -> Bool {
         var opened = false
@@ -101,24 +98,55 @@ enum GrokBot {
     }
 }
 
-// MARK: - Pet view
+// MARK: - Rigged 2D Pose
 
 enum PetState { case walking, idle, dragging, falling, crashed, recovering }
 
-enum Sprite { case idle, walk1, walk2, walk3, walk4, crash }
+enum RigPart: String, CaseIterable {
+    case head = "part_head"
+    case headBlink = "part_head_blink"
+    case torso = "part_torso"
+    case armGun = "part_arm_gun"
+    case armBack = "part_arm_back"
+    case legFront = "part_leg_front"
+    case legBack = "part_leg_back"
+    case crash = "ghost_crash"
+}
+
+struct RigPose {
+    var crashed = false
+    var blinking = false
+    var starPhase: CGFloat = 0
+
+    // All angles in degrees (CCW positive when facing right, matching PIL preview math)
+    var torsoLeanDeg: CGFloat = 0
+    var headTiltDeg: CGFloat = 0
+    var frontLegDeg: CGFloat = 0
+    var backLegDeg: CGFloat = 0
+    var frontArmDeg: CGFloat = 0
+    var backArmDeg: CGFloat = 0
+
+    // Offsets in canonical 512x512 rig space
+    var frontLegLift: CGFloat = 0
+    var backLegLift: CGFloat = 0
+    var headBob: CGFloat = 0
+    var hipDrop: CGFloat = 0      // positive moves hips DOWN from neutral passing height
+    var idleBreathY: CGFloat = 0  // positive moves torso UP slightly during idle breathing
+}
+
+// MARK: - Pet view (30fps CoreGraphics articulated puppet renderer)
 
 final class PetView: NSView {
-    var images: [Sprite: NSImage] = [:]
-    var sprite: Sprite = .idle
+    var parts: [RigPart: NSImage] = [:]
+    var pose = RigPose()
 
     var facingLeft = true
-    var bob: CGFloat = 0          // vertical offset in points
-    var tilt: CGFloat = 0         // radians
+    var bob: CGFloat = 0          // extra vertical offset in points (recovery / bounce)
+    var tilt: CGFloat = 0         // whole-body radians (drag / fall)
     var squashX: CGFloat = 1
     var squashY: CGFloat = 1
     var shakeX: CGFloat = 0
 
-    /// Extra height above the character square, reserved for hops.
     var headroom: CGFloat = 0
 
     var onSingleClick: (() -> Void)?
@@ -128,32 +156,147 @@ final class PetView: NSView {
     var onDragMoved: ((NSPoint) -> Void)?
     var onDragEnded: (() -> Void)?
 
+    // Canonical 512x512 rig constants (identical to preview-rig-v5.png!)
+    static let rigCanvas: CGFloat = 512.0
+    static let groundY: CGFloat = 446.0
+    static let legLen: CGFloat = 94.0
+
     override var isFlipped: Bool { false }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? {
-        // Always claim hits inside our bounds so transparent margins still grab Ghost.
         let local = convert(point, from: superview)
         return bounds.contains(local) ? self : nil
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        guard let img = images[sprite] ?? images[.idle] else { return }
+        ctx.interpolationQuality = .high
+
         let side = bounds.width
-        let drawSide = side
-        let x0: CGFloat = 0
-        // sprite canvas has its feet at y = 310/320, i.e. 10/320 above the canvas bottom
-        let baseY: CGFloat = 0
+        let scale = side / PetView.rigCanvas
 
         ctx.saveGState()
-        ctx.translateBy(x: bounds.midX + shakeX, y: baseY + bob)
+        ctx.translateBy(x: bounds.midX + shakeX, y: bob)
         ctx.rotate(by: tilt)
         ctx.scaleBy(x: (facingLeft ? -1 : 1) * squashX, y: squashY)
         ctx.translateBy(x: -bounds.midX, y: 0)
-        let rect = NSRect(x: x0, y: 0, width: drawSide, height: drawSide)
-        img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0,
-                 respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
+
+        if pose.crashed {
+            if let crashImg = parts[.crash] {
+                let rect = NSRect(x: 0, y: 0, width: side, height: side)
+                crashImg.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0,
+                              respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            }
+            drawOrbitingStars(in: ctx, side: side, phase: pose.starPhase)
+            ctx.restoreGState()
+            return
+        }
+
+        // Convert canonical 512-space Y-down (cx, cy) -> CoreGraphics Y-up points
+        // Ground line (cy = 446) sits at y = 2pt above window bottom.
+        let groundOffsetPt: CGFloat = 2.0
+        func toCG(_ cx: CGFloat, _ cy: CGFloat) -> CGPoint {
+            CGPoint(x: cx * scale, y: (PetView.groundY - cy) * scale + groundOffsetPt)
+        }
+
+        func drawPart(_ part: RigPart, cx: CGFloat, cy: CGFloat, angleDeg: CGFloat) {
+            guard let img = parts[part] else { return }
+            let pt = toCG(cx, cy)
+            let w = img.size.width * scale
+            let h = img.size.height * scale
+            ctx.saveGState()
+            ctx.translateBy(x: pt.x, y: pt.y)
+            ctx.rotate(by: angleDeg * .pi / 180.0)
+            let rect = NSRect(x: -w / 2, y: -h / 2, width: w, height: h)
+            img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0,
+                     respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            ctx.restoreGState()
+        }
+
+        // Neutral passing hip Y = groundY - legLen = 352.0
+        let hipY = (PetView.groundY - PetView.legLen) + pose.hipDrop - pose.idleBreathY
+        let tx: CGFloat = 258.0
+        let ty: CGFloat = hipY - 17.0
+
+        // Rotate child pivot offsets by torsoLeanDeg (in Y-down space, CW = -torsoLeanDeg)
+        let rad = -pose.torsoLeanDeg * .pi / 180.0
+        let cosR = cos(rad), sinR = sin(rad)
+        func childPos(_ dx: CGFloat, _ dy: CGFloat) -> (CGFloat, CGFloat) {
+            (tx + dx * cosR - dy * sinR, ty + dx * sinR + dy * cosR)
+        }
+
+        // Draw order (back to front):
+        // 1. Back arm
+        let ba = childPos(40, -65)
+        drawPart(.armBack, cx: ba.0, cy: ba.1, angleDeg: pose.backArmDeg)
+
+        // 2. Back leg (slightly darker for crisp depth separation)
+        let bl = childPos(8, 17)
+        drawPart(.legBack, cx: bl.0, cy: bl.1 - pose.backLegLift, angleDeg: pose.backLegDeg)
+
+        // 3. Front leg
+        let fl = childPos(-8, 17)
+        drawPart(.legFront, cx: fl.0, cy: fl.1 - pose.frontLegLift, angleDeg: pose.frontLegDeg)
+
+        // 4. Torso
+        drawPart(.torso, cx: tx, cy: ty, angleDeg: pose.torsoLeanDeg)
+
+        // 5. Head (with secondary-motion bob + periodic blink)
+        let hd = childPos(-2, -80)
+        drawPart(pose.blinking ? .headBlink : .head, cx: hd.0, cy: hd.1 - pose.headBob, angleDeg: pose.headTiltDeg)
+
+        // 6. Front arm + rifle
+        let fa = childPos(-56, -67)
+        drawPart(.armGun, cx: fa.0, cy: fa.1, angleDeg: pose.frontArmDeg)
+
+        ctx.restoreGState()
+    }
+
+    private func drawOrbitingStars(in ctx: CGContext, side: CGFloat, phase: CGFloat) {
+        // Head in ghost_crash.png sits around (0.64 * side, 0.44 * side) in Y-up coordinates
+        let centerX = side * 0.65
+        let centerY = side * 0.61
+        let rx = side * 0.16
+        let ry = side * 0.055
+
+        // Subtle dizzy orbit ring
+        ctx.saveGState()
+        ctx.setStrokeColor(NSColor(calibratedWhite: 0.95, alpha: 0.45).cgColor)
+        ctx.setLineWidth(1.2)
+        ctx.setLineDash(phase: phase * 10, lengths: [6, 5])
+        ctx.strokeEllipse(in: CGRect(x: centerX - rx, y: centerY - ry, width: rx * 2, height: ry * 2))
+        ctx.restoreGState()
+
+        // 3 orbiting 5-point yellow cartoon stars
+        for i in 0..<3 {
+            let a = phase + CGFloat(i) * (2.0 * .pi / 3.0)
+            let sx = centerX + cos(a) * rx
+            let sy = centerY + sin(a) * ry
+            // Slight depth scale: stars in front (sin < 0) appear slightly larger
+            let depthScale: CGFloat = 0.85 + 0.25 * (0.5 - 0.5 * sin(a))
+            let outerR = side * 0.044 * depthScale
+            let innerR = outerR * 0.46
+            drawStar(in: ctx, center: CGPoint(x: sx, y: sy), outerR: outerR, innerR: innerR, spin: phase * 1.6 + CGFloat(i))
+        }
+    }
+
+    private func drawStar(in ctx: CGContext, center: CGPoint, outerR: CGFloat, innerR: CGFloat, spin: CGFloat) {
+        let path = CGMutablePath()
+        for p in 0..<10 {
+            let r = (p % 2 == 0) ? outerR : innerR
+            let ang = spin + CGFloat(p) * (.pi / 5.0)
+            let pt = CGPoint(x: center.x + cos(ang) * r, y: center.y + sin(ang) * r)
+            if p == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+        }
+        path.closeSubpath()
+
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.setFillColor(NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.22, alpha: 1.0).cgColor)
+        ctx.setStrokeColor(NSColor(calibratedRed: 0.14, green: 0.12, blue: 0.10, alpha: 0.95).cgColor)
+        ctx.setLineWidth(1.3)
+        ctx.drawPath(using: .fillStroke)
         ctx.restoreGState()
     }
 
@@ -183,7 +326,6 @@ final class PetView: NSView {
         let p = NSEvent.mouseLocation
         let dx = p.x - downPoint.x, dy = p.y - downPoint.y
         maxMove = max(maxMove, hypot(dx, dy))
-        // A click stays a click until the pointer really travels >= 10 px.
         if !didDrag && hypot(dx, dy) >= PetView.dragThreshold {
             didDrag = true
             pendingClick?.cancel()
@@ -206,11 +348,7 @@ final class PetView: NSView {
             return
         }
         if event.clickCount >= 2 { return }
-        if moved >= PetView.dragThreshold {
-            // moved far but never got a drag event: not a click
-            return
-        }
-        // wait briefly to see whether this becomes a double click
+        if moved >= PetView.dragThreshold { return }
         let work = DispatchWorkItem { [weak self] in
             self?.pendingClick = nil
             Log.write("single click fired")
@@ -230,7 +368,7 @@ final class PetView: NSView {
 
 // MARK: - Controller
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var panel: NSPanel!
     var pet: PetView!
     var statusItem: NSStatusItem!
@@ -238,20 +376,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var hintWindow: NSPanel?
 
     var size: CGFloat = 140
-    var pos = NSPoint.zero            // window origin
+    var pos = NSPoint.zero
     var state: PetState = .walking
     var paused = false
 
+    // Timing (strict 30 FPS cap)
+    static let targetFPS: Double = 30.0
+    let timerInterval: TimeInterval = 1.0 / AppDelegate.targetFPS
+    var lastStepTime: TimeInterval = 0
+
+    // Animation clocks & kinematics
     var stateTime: CGFloat = 0
-    var frameClock: CGFloat = 0
-    var walkStep = 0
     var walkPhase: CGFloat = 0
     var breathPhase: CGFloat = 0
-    var hopTime: CGFloat = -1
-    var hopCount = 1
     var endPause = false
 
-    // physics
+    // Blink state
+    var nextBlinkIn: CGFloat = 3.4
+    var blinkRemaining: CGFloat = 0
+
+    // Drag pendulum lag
+    var dragLegSwing: CGFloat = 0
+    var dragLegVel: CGFloat = 0
+
+    // Physics
     var vx: CGFloat = 0
     var vy: CGFloat = 0
     var dropStartY: CGFloat = 0
@@ -261,7 +409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var slideVX: CGFloat = 0
     var recoverTime: CGFloat = 0
 
-    // drag tracking
+    // Drag tracking
     var lastDragPoint: NSPoint = .zero
     var lastDragTime: TimeInterval = 0
     var dragVX: CGFloat = 0
@@ -270,22 +418,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var slipped = false
     var buttonHeld = false
 
-    let tick: CGFloat = 1.0 / 60.0
-    let walkSpeed: CGFloat = 72          // cruise speed, px/s
-    let frameInterval: CGFloat = 0.13    // seconds per walk frame at cruise (~7.7 fps)
-    /// Horizontal distance per walk frame at cruise; frames advance by distance so feet never skate.
-    var frameDistance: CGFloat { walkSpeed * frameInterval }
-    let walkAccel: CGFloat = 200         // px/s^2 ease-in
-    let walkDecel: CGFloat = 170         // px/s^2 ease-out before turning
-    let slowZone: CGFloat = 55           // px before an edge where he starts slowing
+    // Walk calibration (zero foot skating!)
+    let walkSpeed: CGFloat = 68          // cruise speed, pt/s
+    let walkAccel: CGFloat = 180         // pt/s^2 ease-in
+    let walkDecel: CGFloat = 160         // pt/s^2 ease-out
+    let slowZone: CGFloat = 60           // pt before an edge where he slows smoothly
     var currentSpeed: CGFloat = 0
-    var strideDist: CGFloat = 0
+    /// Horizontal pt per radian of walkPhase: matched to 2 * legLen * sin(29deg) / pi * (size / 512)
+    var strideLength: CGFloat {
+        let halfCycleRig = 2.0 * PetView.legLen * sin(29.0 * .pi / 180.0)
+        return (halfCycleRig * (size / PetView.rigCanvas)) / .pi
+    }
     let gravity: CGFloat = 2200
 
-    var headroom: CGFloat { size * 0.30 }
+    var headroom: CGFloat { size * 0.28 }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Log.write("GhostBot v4 launched (4-frame human walk, click opens Grok Bot without hopping)")
+        Log.write("GhostBot v5 launched (fluid 30fps rigged 2D chibi Ghost, zero-hop click)")
         let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         pos = NSPoint(x: vf.maxX - size - 8, y: vf.minY)
 
@@ -295,7 +444,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        // Above Grok Bot's overlay (window layer ~4). .statusBar is layer 25.
         panel.level = .statusBar
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.isMovableByWindowBackground = false
@@ -308,8 +456,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pet = PetView(frame: NSRect(x: 0, y: 0, width: size, height: size + headroom))
         pet.headroom = headroom
         pet.autoresizingMask = [.width, .height]
-        for (key, name) in [(Sprite.idle, "ghost_idle"), (.walk1, "ghost_walk1"), (.walk2, "ghost_walk2"), (.walk3, "ghost_walk3"), (.walk4, "ghost_walk4"), (.crash, "ghost_crash")] {
-            pet.images[key] = loadImage(name)
+        for part in RigPart.allCases {
+            pet.parts[part] = loadImage(part.rawValue)
         }
         panel.contentView = pet
 
@@ -328,7 +476,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pet.facingLeft = true
         enterWalking()
 
-        let t = Timer(timeInterval: TimeInterval(tick), repeats: true) { [weak self] _ in self?.step() }
+        lastStepTime = ProcessInfo.processInfo.systemUptime
+        let t = Timer(timeInterval: timerInterval, repeats: true) { [weak self] _ in self?.step() }
+        t.tolerance = 0.002
         RunLoop.main.add(t, forMode: .common)
         timer = t
     }
@@ -338,11 +488,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return img
         }
         Log.write("missing image \(name)")
-        return NSImage(size: NSSize(width: 320, height: 320))
+        return NSImage(size: NSSize(width: 64, height: 64))
     }
 
     func screenFrame() -> NSRect {
-        // Patrol the main screen, as requested; fall back to the panel's screen.
         if let m = NSScreen.main { return m.visibleFrame }
         return panel?.screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     }
@@ -353,16 +502,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state = .walking
         stateTime = 0
         endPause = false
-        frameClock = 0
-        walkStep = 0
-        strideDist = 0
-        currentSpeed = 0          // ease in from a standstill
+        currentSpeed = 0
     }
 
     func enterIdle() {
         state = .idle
         stateTime = 0
-        pet.sprite = .idle
+        currentSpeed = 0
     }
 
     // MARK: drag
@@ -371,7 +517,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         buttonHeld = true
         slipped = false
         state = .dragging
-        hopTime = -1
         lastDragPoint = pos
         lastDragTime = ProcessInfo.processInfo.systemUptime
         dragVX = 0
@@ -382,15 +527,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func moveDrag(to p: NSPoint) {
-        if slipped { return }   // he broke free; ignore the rest of this grab
+        if slipped { return }
         let now = ProcessInfo.processInfo.systemUptime
         let dt = CGFloat(max(now - lastDragTime, 0.001))
         let dx = p.x - lastDragPoint.x
         let dy = p.y - lastDragPoint.y
-        let instVX = dx / dt
-        let instVY = dy / dt
-        dragVX = dragVX * 0.6 + instVX * 0.4
-        dragVY = dragVY * 0.6 + instVY * 0.4
+        dragVX = dragVX * 0.6 + (dx / dt) * 0.4
+        dragVY = dragVY * 0.6 + (dy / dt) * 0.4
         totalDragDist += hypot(dx, dy)
         lastDragPoint = p
         lastDragTime = now
@@ -400,7 +543,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.setFrameOrigin(pos)
 
         if totalDragDist > 1100 {
-            // dragged / shaken too much: slips out of the grab and falls
             slipped = true
             Log.write("slipped free after drag distance \(Int(totalDragDist))")
             startFall(vx: dragVX * 0.5, vy: min(dragVY, 0))
@@ -413,7 +555,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             slipped = false
             return
         }
-        // if the mouse stopped before release, the toss velocity should be ~0
         let sinceMove = CGFloat(ProcessInfo.processInfo.systemUptime - lastDragTime)
         if sinceMove > 0.08 { dragVX *= 0.2; dragVY *= 0.2 }
         let vf = screenFrame()
@@ -435,8 +576,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         vy = max(-600, min(900, fy))
         dropStartY = pos.y
         fallSpin = 0
-        pet.sprite = .idle
-        hopTime = -1
         Log.write("falling from y=\(Int(pos.y)) vx=\(Int(vx)) vy=\(Int(vy)) drag=\(Int(totalDragDist))")
     }
 
@@ -451,21 +590,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state = .crashed
         crashTimer = 0
         impactTime = 0
-        pet.sprite = .crash
-        // rebound + slide
         vy = min(260, abs(impactVY) * 0.22)
         slideVX = vx * 0.5 + (pet.facingLeft ? -1 : 1) * 40
         vx = 0
     }
 
-    // MARK: animation loop
+    // MARK: 30 FPS animation loop
 
     func step() {
-        let dt = tick
+        let now = ProcessInfo.processInfo.systemUptime
+        let rawDt = CGFloat(now - lastStepTime)
+        lastStepTime = now
+        let dt = min(max(rawDt, 0.001), 0.05)
+
         let vf = screenFrame()
         let ground = vf.minY
         stateTime += dt
         breathPhase += dt
+
+        // Periodic cute eye blink (every 3.2 - 5.5s, 115ms duration)
+        if blinkRemaining > 0 {
+            blinkRemaining -= dt
+        } else {
+            nextBlinkIn -= dt
+            if nextBlinkIn <= 0 {
+                blinkRemaining = 0.115
+                nextBlinkIn = CGFloat.random(in: 3.2...5.5)
+            }
+        }
+
+        var pose = RigPose()
+        pose.blinking = blinkRemaining > 0
 
         var bob: CGFloat = 0
         var tilt: CGFloat = 0
@@ -482,56 +637,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let dir: CGFloat = pet.facingLeft ? -1 : 1
             let remaining = pet.facingLeft ? (pos.x - leftEdge) : (rightEdge - pos.x)
 
-            // ease-out as he approaches the edge, ease-in after starting
             var target = walkSpeed
             if remaining < slowZone {
-                target = max(walkSpeed * 0.18, walkSpeed * remaining / slowZone)
+                target = max(walkSpeed * 0.15, walkSpeed * remaining / slowZone)
             }
             if currentSpeed < target {
                 currentSpeed = min(target, currentSpeed + walkAccel * dt)
             } else {
                 currentSpeed = max(target, currentSpeed - walkDecel * dt)
             }
-            let step = min(currentSpeed * dt, max(0, remaining))
-            pos.x += dir * step
+
+            let stepDist = min(currentSpeed * dt, max(0, remaining))
+            pos.x += dir * stepDist
             pos.y = ground
 
             var reachedEnd = false
             if pet.facingLeft && pos.x <= leftEdge + 0.01 { pos.x = leftEdge; reachedEnd = true }
             if !pet.facingLeft && pos.x >= rightEdge - 0.01 { pos.x = rightEdge; reachedEnd = true }
 
-            // 4-frame human cycle driven by distance travelled:
-            // walk1 contact (L fwd) -> walk2 passing -> walk3 contact (R fwd) -> walk4 passing
-            strideDist += step
-            while strideDist >= frameDistance {
-                strideDist -= frameDistance
-                walkStep = (walkStep + 1) % 4
-            }
-            let cycle: [Sprite] = [.walk1, .walk2, .walk3, .walk4]
-            pet.sprite = cycle[walkStep]
+            // Continuous walk phase proportional to horizontal distance moved (zero foot skating!)
+            walkPhase += stepDist / strideLength
+            if walkPhase > 2.0 * .pi { walkPhase -= 2.0 * .pi }
 
-            // stride phase 0..2pi over the full 4-frame cycle; contacts at 0 and pi, passing at pi/2 and 3pi/2
-            let phase = (CGFloat(walkStep) + strideDist / frameDistance) / 4 * 2 * .pi
-            let speedRatio = min(1, currentSpeed / walkSpeed)
-            // 0 px on contact frames, 2.5 px up on passing frames
-            bob = 2.5 * (0.5 - 0.5 * cos(phase * 2)) * speedRatio
-            // subtle forward lean (~2.5 degrees) in the direction of travel
-            tilt = -dir * 2.5 * .pi / 180.0 * speedRatio
+            let speedRatio = min(1.0, currentSpeed / walkSpeed)
+            let maxLegDeg: CGFloat = 29.0 * speedRatio
+
+            pose.frontLegDeg = sin(walkPhase) * maxLegDeg
+            pose.backLegDeg = sin(walkPhase + .pi) * maxLegDeg
+
+            // Natural foot lift during forward swing
+            pose.frontLegLift = max(0, cos(walkPhase)) * 14.0 * speedRatio
+            pose.backLegLift = max(0, cos(walkPhase + .pi)) * 14.0 * speedRatio
+
+            // Ground-locked IK hip height: planted foot stays locked to ground baseline every frame!
+            let frontReach = cos(pose.frontLegDeg * .pi / 180.0) * PetView.legLen - pose.frontLegLift
+            let backReach = cos(pose.backLegDeg * .pi / 180.0) * PetView.legLen - pose.backLegLift
+            pose.hipDrop = max(0, PetView.legLen - max(frontReach, backReach))
+
+            // Forward lean, secondary-motion head lag, counter-swinging arms
+            pose.torsoLeanDeg = -3.2 * speedRatio
+            let hCos = cos(walkPhase - 0.35)
+            pose.headBob = (hCos * hCos) * 4.0 * speedRatio
+            pose.headTiltDeg = pose.torsoLeanDeg * 0.55 + sin(walkPhase * 2.0 - 0.4) * 2.0 * speedRatio
+            pose.frontArmDeg = sin(walkPhase + .pi) * 12.0 * speedRatio
+            pose.backArmDeg = sin(walkPhase) * 18.0 * speedRatio
+
             if reachedEnd {
                 state = .idle
                 stateTime = 0
                 endPause = true
                 currentSpeed = 0
-                pet.sprite = .idle
             }
 
         case .idle:
             pos.y += (ground - pos.y) * min(1, dt * 8)
-            pet.sprite = .idle
-            sy = 1 + 0.015 * sin(breathPhase * 2.2)
-            bob = 0.6 * (1 + sin(breathPhase * 2.2))
+            // Gentle breathing bob (~1.5pt at 140pt scale -> ~5.5px in 512-space)
+            let b = sin(breathPhase * 2.2)
+            pose.idleBreathY = (b * 0.5 + 0.5) * 5.2
+            pose.headBob = (sin(breathPhase * 2.2 - 0.4) * 0.5 + 0.5) * 2.0
+            pose.frontArmDeg = b * 1.6
+            pose.backArmDeg = -b * 2.0
             if endPause {
-                if stateTime >= 0.9 {
+                if stateTime >= 0.85 {
                     pet.facingLeft.toggle()
                     if paused { enterIdle() } else { enterWalking() }
                 }
@@ -540,35 +707,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
         case .dragging:
-            pet.sprite = .idle
-            // dangling tilt follows horizontal velocity
-            let target = max(-0.42, min(0.42, -dragVX / 2200))
-            tilt = target
+            // Playful pendulum dangle & kick driven by horizontal drag velocity
+            let dirSign: CGFloat = pet.facingLeft ? -1 : 1
+            let targetSwing = max(-34, min(34, -dragVX * dirSign / 32.0))
+            let springAcc = (targetSwing - dragLegSwing) * 42.0 - dragLegVel * 7.5
+            dragLegVel += springAcc * dt
+            dragLegSwing += dragLegVel * dt
+            let kick = sin(breathPhase * 11.0) * 11.0
+
+            pose.frontLegDeg = dragLegSwing + kick
+            pose.backLegDeg = dragLegSwing - kick * 0.85
+            pose.frontArmDeg = dragLegSwing * 0.5 - 10
+            pose.backArmDeg = dragLegSwing * 0.65 + 14
+            pose.headTiltDeg = -dragLegSwing * 0.25
+            tilt = max(-0.36, min(0.36, -dragVX / 2400))
             bob = 2
-            sy = 1.02
-            // decay measured velocity when the pointer pauses
             if CGFloat(ProcessInfo.processInfo.systemUptime - lastDragTime) > 0.05 {
-                dragVX *= 0.85
-                dragVY *= 0.85
+                dragVX *= 0.82
+                dragVY *= 0.82
             }
 
         case .falling:
             vy -= gravity * dt
-            vx *= pow(0.55, dt)          // slight air damping
+            vx *= pow(0.55, dt)
             pos.x += vx * dt
             pos.y += vy * dt
             let minX = vf.minX
             let maxX = vf.maxX - size
             if pos.x < minX { pos.x = minX; vx = -vx * 0.55 }
             if pos.x > maxX { pos.x = maxX; vx = -vx * 0.55 }
-            pet.sprite = .idle
+
+            // Flailing limbs while falling
+            let flail = sin(breathPhase * 16.0)
+            pose.frontLegDeg = flail * 24
+            pose.backLegDeg = -flail * 24
+            pose.frontArmDeg = -18 + flail * 10
+            pose.backArmDeg = 28 - flail * 16
             if abs(vy) > 300 || abs(vx) > 300 {
                 fallSpin += dt * (vx >= 0 ? -1 : 1) * min(6.0, (abs(vy) + abs(vx)) / 350)
-                tilt = max(-0.6, min(0.6, fallSpin * 0.25))
+                tilt = max(-0.55, min(0.55, fallSpin * 0.25))
             } else {
                 tilt *= 0.9
             }
-            sy = 1.03
             if pos.y <= ground {
                 let impact = vy
                 let drop = dropStartY - ground
@@ -577,7 +757,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if drop > 120 || abs(impact) > 480 || totalDragDist > 450 {
                     landCrash(impactVY: impact, dropHeight: drop)
                 } else if impact < -250 {
-                    vy = -impact * 0.25   // tiny hop, still falling
+                    vy = -impact * 0.25
                     pos.y = ground + 0.5
                 } else {
                     landOnFeet()
@@ -586,8 +766,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case .crashed:
             crashTimer += dt
-            pet.sprite = .crash
-            // impact bounce / thud
+            pose.crashed = true
+            pose.starPhase = crashTimer * 4.2
             if impactTime >= 0 {
                 impactTime += dt
                 vy -= gravity * dt
@@ -596,7 +776,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     pos.y = ground
                     if vy < -60 { vy = -vy * 0.3 } else { vy = 0 }
                 }
-                // horizontal slide with friction
                 pos.x += slideVX * dt
                 slideVX *= pow(0.02, dt)
                 let minX = vf.minX
@@ -609,7 +788,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 pos.y = ground
             }
-            // dizzy breathing / shake while knocked down
             shake = sin(crashTimer * 18) * 1.2 * max(0, 1 - crashTimer / 2.4)
             bob = 0.5 * (1 + sin(crashTimer * 3.0))
             if crashTimer >= 2.4 {
@@ -624,12 +802,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let dur: CGFloat = 0.45
             let u = min(1, recoverTime / dur)
             if recoverTime < 0.12 {
-                pet.sprite = .crash
+                pose.crashed = true
+                pose.starPhase = (2.4 + recoverTime) * 4.2
                 sy = 0.94
             } else {
-                pet.sprite = .idle
                 let h = sin((recoverTime - 0.12) / (dur - 0.12) * .pi)
-                bob = max(0, h) * size * 0.14
+                bob = max(0, h) * size * 0.12
                 sy = 1 + 0.04 * h
             }
             if u >= 1 {
@@ -638,28 +816,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        // overlay hop animation (click feedback)
-        if hopTime >= 0 && (state == .walking || state == .idle) {
-            hopTime += dt
-            let hopDur: CGFloat = 0.36
-            let total = hopDur * CGFloat(hopCount)
-            if hopTime >= total {
-                hopTime = -1
-            } else {
-                let local = (hopTime.truncatingRemainder(dividingBy: hopDur)) / hopDur
-                let h = sin(local * .pi)
-                bob += h * size * 0.16
-                sy *= 1 + 0.05 * h
-                if local < 0.15 { sy *= 0.94 }
-                pet.sprite = .idle
-            }
-        } else if hopTime >= 0 {
-            hopTime = -1
-        }
-
-        // keep on screen horizontally
         pos.x = max(vf.minX - size * 0.05, min(pos.x, vf.maxX - size * 0.95))
 
+        pet.pose = pose
         pet.bob = bob
         pet.tilt = tilt
         pet.squashX = sx
@@ -669,22 +828,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pet.needsDisplay = true
     }
 
-    func startHop(count: Int) {
-        if state == .crashed || state == .recovering || state == .falling { return }
-        hopCount = count
-        hopTime = 0
-    }
-
-    // MARK: clicks
+    // MARK: clicks (zero-hop preserved)
 
     func handleSingleClick() {
-        // A clean click never hops, lifts, or moves Ghost; it only opens Grok Bot.
-        hopTime = -1
         Log.write("single click -> open Grok Bot main chat via grokbot:// (no hop), state=\(state) y=\(Int(pos.y))")
         GrokBot.openMainChat()
     }
 
-    /// Right-click action: toss Ghost upward so he falls and crash-lands.
     func dropCrash() {
         if state == .dragging { return }
         Log.write("menu Drop / Crash")
@@ -692,43 +842,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let vf = screenFrame()
         pos.y = max(pos.y, vf.minY) + 1
         startFall(vx: 0, vy: 520)
-        dropStartY = pos.y + 400   // guarantee a crash landing
-    }
-
-    func showHint(_ text: String) {
-        hintWindow?.orderOut(nil)
-        let label = NSTextField(labelWithString: text)
-        label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        label.textColor = .white
-        label.sizeToFit()
-        let pad: CGFloat = 10
-        let w = label.frame.width + pad * 2
-        let h = label.frame.height + pad
-        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: w, height: h),
-                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        p.isOpaque = false
-        p.backgroundColor = .clear
-        p.level = .statusBar
-        p.ignoresMouseEvents = true
-        p.hasShadow = false
-        p.collectionBehavior = [.canJoinAllSpaces, .stationary]
-        let bg = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
-        bg.wantsLayer = true
-        bg.layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.9).cgColor
-        bg.layer?.cornerRadius = 8
-        label.frame.origin = NSPoint(x: pad, y: pad / 2)
-        bg.addSubview(label)
-        p.contentView = bg
-        let vf = screenFrame()
-        var x = pos.x + size / 2 - w / 2
-        x = max(vf.minX + 4, min(x, vf.maxX - w - 4))
-        p.setFrameOrigin(NSPoint(x: x, y: pos.y + size + 6))
-        p.orderFrontRegardless()
-        hintWindow = p
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self, weak p] in
-            p?.orderOut(nil)
-            if self?.hintWindow === p { self?.hintWindow = nil }
-        }
+        dropStartY = pos.y + 400
     }
 
     // MARK: menus
@@ -753,7 +867,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let b = statusItem.button {
-            let img = loadImage("ghost_idle")
+            let img = loadImage("part_head")
             let icon = NSImage(size: NSSize(width: 18, height: 18))
             icon.lockFocus()
             img.draw(in: NSRect(x: 0, y: 0, width: 18, height: 18), from: .zero, operation: .sourceOver, fraction: 1)
@@ -767,44 +881,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func menuOpenGrok() { GrokBot.openMainChat() }
-
     @objc func menuDropCrash() { dropCrash() }
 
     @objc func menuTogglePause() {
         paused.toggle()
         Log.write("paused=\(paused)")
-        if paused && state == .walking { enterIdle(); endPause = false }
-        if !paused && state == .idle && !endPause { enterWalking() }
+        if paused { enterIdle() } else { enterWalking() }
     }
 
-    @objc func menuSize(_ sender: NSMenuItem) {
-        guard let v = sender.representedObject as? CGFloat else { return }
-        let bottom = pos.y
-        let centerX = pos.x + size / 2
-        size = v
-        pos = NSPoint(x: centerX - size / 2, y: bottom)
-        panel.setFrame(NSRect(origin: pos, size: NSSize(width: size, height: size + headroom)), display: true)
-        pet.headroom = headroom
-        pet.needsDisplay = true
+    @objc func menuQuit() {
+        Log.write("quit")
+        NSApp.terminate(nil)
     }
 
-    @objc func menuQuit() { NSApp.terminate(nil) }
-}
-
-extension AppDelegate: NSMenuDelegate {
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === statusItem.menu else { return }
-        menu.removeAllItems()
-        let fresh = buildMenu()
-        for it in fresh.items {
-            fresh.removeItem(it)
-            menu.addItem(it)
+    func menuWillOpen(_ menu: NSMenu) {
+        if let i = menu.item(withTitle: "Walk / Pause") {
+            i.state = paused ? .on : .off
         }
     }
 }
 
+// MARK: - Entry point
+
 let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.accessory)
 app.run()
