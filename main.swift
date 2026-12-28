@@ -1,4 +1,6 @@
 import Cocoa
+import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Logging
 
@@ -208,11 +210,21 @@ final class PetView: NSView {
     /// v7: measured visual bbox midpoint of the assembled neutral rig (rig x 124...347 -> 235.5).
     /// Mirroring around this axis keeps the silhouette fixed in place: zero sideways jump on flip.
     static let visualCenterRigX: CGFloat = 235.5
+    /// v9 standing stance hip offsets (rig units, +x = facing direction)
+    static let backLegDX: CGFloat = -10
+    static let frontLegDX: CGFloat = 18
     /// v7: crash sprite bbox midpoint (rig x 54...487 -> 270.5).
     static let crashCenterRigX: CGFloat = 270.5
 
     /// View-space x of the mirror axis for the standing rig.
     var visualPivotX: CGFloat { padX + PetView.visualCenterRigX * (rigSide / PetView.rigCanvas) }
+
+    /// v9: imported PNG character (nil = rigged chibi Ghost).
+    var customImage: NSImage? = nil
+    /// v9: walk cycle phase, used for the cute hop of imported PNG buddies.
+    var customPhase: CGFloat = 0
+    /// v9: Drag & Crash Physics toggle.
+    var dragEnabled = true
 
     var onSingleClick: (() -> Void)?
     var onDoubleClick: (() -> Void)?
@@ -255,6 +267,13 @@ final class PetView: NSView {
         ctx.rotate(by: tilt)
         ctx.scaleBy(x: faceSign * squashX, y: squashY)
         ctx.translateBy(x: -cxMid, y: 0)
+
+        if let custom = customImage {
+            drawCustomBuddy(custom, in: ctx, side: side)
+            if pose.crashed { drawOrbitingStars(in: ctx, side: side, phase: pose.starPhase) }
+            ctx.restoreGState()
+            return
+        }
 
         if pose.crashed {
             if let crashImg = parts[.crash] {
@@ -306,11 +325,13 @@ final class PetView: NSView {
         drawPart(.armBack, cx: ba.0, cy: ba.1, angleDeg: pose.backArmDeg)
 
         // 2. Back leg (slightly darker for crisp depth separation)
-        let bl = childPos(8, 17)
+        // v9: balanced standing stance. Back boot sits slightly behind (-x), front boot cleanly
+        // in front (+x); the old (+8, -8) stacked the boots almost on top of each other.
+        let bl = childPos(PetView.backLegDX, 17)
         drawPart(.legBack, cx: bl.0, cy: bl.1 - pose.backLegLift, angleDeg: pose.backLegDeg)
 
         // 3. Front leg
-        let fl = childPos(-8, 17)
+        let fl = childPos(PetView.frontLegDX, 17)
         drawPart(.legFront, cx: fl.0, cy: fl.1 - pose.frontLegLift, angleDeg: pose.frontLegDeg)
 
         // 4. Torso
@@ -340,6 +361,19 @@ final class PetView: NSView {
         ctx.restoreGState()
 
         // 8. v7: tracers, shells, smoke and impacts are drawn on the full-screen click-through overlay
+    }
+
+    /// v9: draws an imported transparent PNG as a cute bouncing desktop buddy.
+    private func drawCustomBuddy(_ img: NSImage, in ctx: CGContext, side: CGFloat) {
+        let iw = max(img.size.width, 1), ih = max(img.size.height, 1)
+        let box = side * 0.92
+        let k = min(box / iw, box / ih)
+        let w = iw * k, h = ih * k
+        let hop: CGFloat = pose.crashed ? 0 : abs(sin(customPhase)) * side * 0.045
+        let breathe: CGFloat = pose.crashed ? 0 : (sin(customPhase * 0.5) * 0.5 + 0.5) * 0.015
+        let rect = NSRect(x: padX + (side - w) / 2, y: 2 + hop, width: w, height: h * (1 + breathe))
+        img.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0,
+                 respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
     }
 
     // MARK: v6 calibration (measured from part_head.png 272x406 and part_arm_gun.png 122x314)
@@ -554,7 +588,7 @@ final class PetView: NSView {
         let p = NSEvent.mouseLocation
         let dx = p.x - downPoint.x, dy = p.y - downPoint.y
         maxMove = max(maxMove, hypot(dx, dy))
-        if !didDrag && hypot(dx, dy) >= PetView.dragThreshold {
+        if !didDrag && dragEnabled && hypot(dx, dy) >= PetView.dragThreshold {
             didDrag = true
             pendingClick?.cancel()
             pendingClick = nil
@@ -752,21 +786,32 @@ final class FXView: NSView {
 
 // MARK: - Controller
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class GhostCharacter: NSObject {
     var panel: NSPanel!
     var pet: PetView!
-    var statusItem: NSStatusItem!
     var timer: Timer?
     var hintWindow: NSPanel?
 
     var size: CGFloat = 140
+    /// v9
+    var record = CharacterRecord()
+    var slot = 0
+    weak var hub: AppHub?
+    var hidden = false
+    // v9 display smoothing state
+    var displayInit = false
+    var shownPose = RigPose()
+    var shownBob: CGFloat = 0
+    var shownTilt: CGFloat = 0
+    var shownSX: CGFloat = 1
+    var shownSY: CGFloat = 1
     var pos = NSPoint.zero
     var state: PetState = .walking
     var paused = false
 
     // Timing (strict 30 FPS cap)
     static let targetFPS: Double = 30.0
-    let timerInterval: TimeInterval = 1.0 / AppDelegate.targetFPS
+    let timerInterval: TimeInterval = 1.0 / GhostCharacter.targetFPS
     var lastStepTime: TimeInterval = 0
 
     // Animation clocks & kinematics
@@ -804,7 +849,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var buttonHeld = false
 
     // Walk calibration (zero foot skating!)
-    let walkSpeed: CGFloat = 68          // cruise speed, pt/s
+    var walkSpeed: CGFloat = 72          // cruise speed, pt/s
     let walkAccel: CGFloat = 180         // pt/s^2 ease-in
     let walkDecel: CGFloat = 160         // pt/s^2 ease-out
     let slowZone: CGFloat = 60           // pt before an edge where he slows smoothly
@@ -818,16 +863,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     var headroom: CGFloat { size * 0.28 }
 
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        let k0 = keyboardIdleSeconds()
-        Log.write("GhostBot v8 launched (2D step-pivot turn, hover dead-zone, typing-bar avoidance)")
-        Log.write(String(format: "keyIdle probe: combined=%.2f hid=%.2f min=%.2f frontmost=%@",
-                         CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown),
-                         CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown),
-                         k0, NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil"))
+    /// v9: builds this character's floating panel and rig. Called by the hub.
+    func start(startX: CGFloat?) {
         let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        pos = NSPoint(x: vf.maxX - size - 8, y: vf.minY)
-
+        size = 140 * SettingsStore.shared.sizeScale
+        pos = NSPoint(x: startX ?? (vf.maxX - size - 8), y: vf.minY)
         panel = NSPanel(contentRect: NSRect(origin: NSPoint(x: pos.x - padX, y: pos.y), size: NSSize(width: size + padX * 2, height: size + headroom + padTop)),
                         styleMask: [.borderless, .nonactivatingPanel],
                         backing: .buffered, defer: false)
@@ -855,52 +895,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         pet.onSingleClick = { [weak self] in self?.handleSingleClick() }
         pet.onDoubleClick = { [weak self] in
-            Log.write("double click -> open Grok Bot main chat (no hop)")
-            GrokBot.openMainChat()
+            Log.write("double click -> open connected bot (no hop)")
+            self?.openConnectedBot()
         }
-        pet.menuProvider = { [weak self] in self?.buildMenu() ?? NSMenu() }
         pet.onDragBegan = { [weak self] in self?.beginDrag() }
         pet.onDragMoved = { [weak self] p in self?.moveDrag(to: p) }
         pet.onDragEnded = { [weak self] in self?.endDrag() }
 
+        pet.customImage = record.kind == "custom" ? CharacterRecord.loadCustomImage(record) : nil
+        pet.dragEnabled = SettingsStore.shared.dragCrash
         panel.orderFrontRegardless()
-        setupFXOverlay()
-        setupStatusItem()
-        pet.facingLeft = true
+        pet.facingLeft = slot % 2 == 0
+        randomPauseIn = CGFloat.random(in: 6...15)
+        nextShotIn = CGFloat.random(in: 10...30)
         enterWalking()
-
-        lastStepTime = ProcessInfo.processInfo.systemUptime
-        let t = Timer(timeInterval: timerInterval, repeats: true) { [weak self] _ in self?.step() }
-        t.tolerance = 0.002
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        applySettings()
     }
 
-    func setupFXOverlay() {
-        let f = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        fxWindow = NSWindow(contentRect: f, styleMask: [.borderless], backing: .buffered, defer: false)
-        fxWindow.isOpaque = false
-        fxWindow.backgroundColor = .clear
-        fxWindow.hasShadow = false
-        fxWindow.level = .statusBar
-        fxWindow.ignoresMouseEvents = true
-        fxWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        fxWindow.isReleasedWhenClosed = false
-        fxWindow.hidesOnDeactivate = false
-        fxView = FXView(frame: NSRect(origin: .zero, size: f.size))
-        fxView.origin = f.origin
-        fxWindow.contentView = fxView
-        // stays ordered out until there is something to draw (zero idle cost)
-        fxShown = false
+    /// v9: live-applies Behavior settings to this character.
+    func applySettings() {
+        let st = SettingsStore.shared
+        pet.dragEnabled = st.dragCrash
+        let newSize = 140 * st.sizeScale
+        if abs(newSize - size) > 0.5 {
+            size = newSize
+            let f = NSRect(x: pos.x - padX, y: pos.y, width: size + padX * 2, height: size + headroom + padTop)
+            panel.setFrame(f, display: true)
+            pet.frame = NSRect(origin: .zero, size: f.size)
+            pet.rigSide = size
+            pet.headroom = headroom
+            pet.needsDisplay = true
+        }
+        walkSpeed = st.walkSpeed
+        avoidTypingBar = st.avoidTyping
+        if !avoidTypingBar && typingAvoidActive { endTypingAvoidance(reason: "settings off") }
+        let wantPaused = !st.patrolWalking
+        if paused != wantPaused {
+            paused = wantPaused
+            if onGroundBehavior && !typingAvoidActive {
+                if paused { enterIdle() } else { enterWalking() }
+            }
+        }
+        setVisible(record.visible)
     }
 
-    func syncFXOverlayFrame() {
-        guard let scr = NSScreen.main else { return }
-        let f = scr.frame
-        if fxWindow.frame != f {
-            fxWindow.setFrame(f, display: false)
-            fxView.frame = NSRect(origin: .zero, size: f.size)
-            fxView.origin = f.origin
+    func setVisible(_ v: Bool) {
+        hidden = !v
+        if v { panel.orderFrontRegardless() } else { panel.orderOut(nil) }
+    }
+
+    func closeCharacter() {
+        panel.orderOut(nil)
+        panel.close()
+    }
+
+    var statusText: String {
+        if hidden { return "Hidden" }
+        if typingAvoidActive { return "Avoiding Typing Bar" }
+        if paused { return "Paused" }
+        switch state {
+        case .walking: return "Patrolling"
+        case .checking: return "Looking Around"
+        case .alert: return "Watching Cursor"
+        case .shooting: return "Firing"
+        case .dragging: return "Being Carried"
+        case .falling, .crashed, .recovering: return "Crashed"
+        case .idle: return "Standing"
         }
     }
 
@@ -961,8 +1021,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var resumeAfterShotPaused = false
 
     // ---------- v7: full-screen click-through FX overlay
-    var fxWindow: NSWindow!
-    var fxView: FXView!
+    var fxWindow: NSWindow! { hub?.fxWindow }
+    var fxView: FXView! { hub?.fxView }
     var fxShown = false
 
     // ---------- v7: smooth animated turn (squash-flip around the true visual center)
@@ -1241,8 +1301,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.turnScaleX = nil
         if inZone {
             let centerOffset = PetView.visualCenterRigX * (size / PetView.rigCanvas)
-            let leftX = vf.minX + 100                         // safe left corner (~60-140)
-            let rightX = vf.minX + w - 225                    // safe right side (~w-260 ... w-190)
+            let slotOff = CGFloat(slot) * (size * 0.62)
+            let leftX = vf.minX + 100 + slotOff               // safe left corner (~60-140)
+            let rightX = vf.minX + w - 225 - slotOff          // safe right side (~w-260 ... w-190)
             avoidTargetX = abs(pos.x - leftX) <= abs(pos.x - rightX) ? leftX : rightX
             _ = centerOffset
             avoidNeedsMove = true
@@ -1533,7 +1594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateTypingAvoidance(dt)
 
         // v7: advance full-screen FX
-        if !fxView.fx.isEmpty { fxView.fx.step(dt) }
+        // v9: the shared FX overlay is stepped once per frame by the hub
 
         switch state {
         case .walking, .idle, .checking, .alert, .shooting:
@@ -1546,7 +1607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 beginShooting()
             }
 
-            let cursorNear = cursorDist < 260 && !typingAvoidActive
+            let cursorNear = cursorDist < 260 && !typingAvoidActive && SettingsStore.shared.cursorTracking
             if state != .shooting && !typingAvoidActive {
                 if cursorNear {
                     if state != .alert {
@@ -1556,6 +1617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         cursorAwayTime = 0
                     }
                 } else if state == .alert {
+                    if !SettingsStore.shared.cursorTracking { cursorAwayTime = 10 }
                     if cursorDist > 300 { cursorAwayTime += dt } else { cursorAwayTime = 0 }
                     if cursorAwayTime > 0.6 {
                         Log.write("cursor left -> resume patrol")
@@ -1707,7 +1769,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if shootT >= holdEnd + 0.30 {
                     Log.write("fire burst done")
                     shotClock = 0
-                    nextShotIn = CGFloat.random(in: 16...30)
+                    nextShotIn = SettingsStore.shared.nextShotDelay()
                     if resumeAfterShotPaused || paused { enterIdle() } else { enterWalking() }
                 }
 
@@ -1762,6 +1824,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pose.idleBreathY = (br * 0.5 + 0.5) * 5.2 * still
             pose.headBob = walkHeadBob + (sin(breathPhase * 2.2 - 0.4) * 0.5 + 0.5) * 2.0 * still
             pose.headTiltDeg = walkHeadTilt
+            // v9: slight cute relaxed head tilt while standing / idle (fades out while walking)
+            if state == .idle || state == .checking || typingAvoidActive {
+                pose.headTiltDeg += 3.0 * still
+            } else {
+                pose.headTiltDeg += 1.6 * still
+            }
             pose.frontArmDeg = walkFrontArm + br * 1.6 * still
             pose.backArmDeg = walkBackArm - br * 2.0 * still
 
@@ -1858,7 +1926,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             // random shot scheduling while patrolling
-            if state == .walking && !paused && !wantRandomPause && !typingAvoidActive {
+            if state == .walking && !paused && !wantRandomPause && !typingAvoidActive && SettingsStore.shared.randomShoot && record.kind != "custom" {
                 shotClock += dt
                 if shotClock >= nextShotIn && remaining > 80 && cursorDist > 320 {
                     beginShooting()
@@ -2012,31 +2080,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             flashLeft = 0
         }
 
-        pet.pose = pose
-        pet.bob = bob + turnBob
-        pet.tilt = tilt
-        pet.squashX = sx * turnSX
-        pet.squashY = sy * turnSY
+        // v9: critically-damped smoothing of every displayed joint so state changes
+        // (walk <-> idle <-> turn <-> aim <-> shoot <-> recovery) never snap or pop.
+        pet.customPhase = walkPhase + breathPhase * 0.6
+        let targetBob = bob + turnBob
+        let targetSX = sx * turnSX
+        let targetSY = sy * turnSY
+        if !displayInit {
+            displayInit = true
+            shownPose = pose
+            shownBob = targetBob; shownTilt = tilt; shownSX = targetSX; shownSY = targetSY
+        } else {
+            let tau: CGFloat = 0.045
+            func sm(_ a: CGFloat, _ b: CGFloat, _ t: CGFloat = tau) -> CGFloat { approach(a, b, dt, tau: t) }
+            shownPose.torsoLeanDeg = sm(shownPose.torsoLeanDeg, pose.torsoLeanDeg)
+            shownPose.headTiltDeg = sm(shownPose.headTiltDeg, pose.headTiltDeg)
+            shownPose.frontLegDeg = sm(shownPose.frontLegDeg, pose.frontLegDeg, 0.035)
+            shownPose.backLegDeg = sm(shownPose.backLegDeg, pose.backLegDeg, 0.035)
+            shownPose.frontArmDeg = sm(shownPose.frontArmDeg, pose.frontArmDeg)
+            shownPose.backArmDeg = sm(shownPose.backArmDeg, pose.backArmDeg)
+            shownPose.frontLegLift = sm(shownPose.frontLegLift, pose.frontLegLift, 0.035)
+            shownPose.backLegLift = sm(shownPose.backLegLift, pose.backLegLift, 0.035)
+            shownPose.hipDrop = sm(shownPose.hipDrop, pose.hipDrop, 0.035)
+            shownPose.headBob = sm(shownPose.headBob, pose.headBob)
+            shownPose.idleBreathY = sm(shownPose.idleBreathY, pose.idleBreathY)
+            shownPose.gunRecoilBack = sm(shownPose.gunRecoilBack, pose.gunRecoilBack, 0.025)
+            shownPose.eyeTrack = sm(shownPose.eyeTrack, pose.eyeTrack, 0.06)
+            shownPose.pupilX = sm(shownPose.pupilX, pose.pupilX, 0.05)
+            shownPose.pupilY = sm(shownPose.pupilY, pose.pupilY, 0.05)
+            shownPose.muzzleFlash = pose.muzzleFlash   // flash must stay crisp (2 frames)
+            shownPose.starPhase = pose.starPhase
+            shownPose.blinking = pose.blinking
+            shownPose.crashed = pose.crashed
+            shownBob = sm(shownBob, targetBob)
+            shownTilt = sm(shownTilt, tilt, 0.05)
+            shownSX = sm(shownSX, targetSX, 0.04)
+            shownSY = sm(shownSY, targetSY, 0.04)
+        }
+        pet.pose = shownPose
+        pet.bob = shownBob
+        pet.tilt = shownTilt
+        pet.squashX = shownSX
+        pet.squashY = shownSY
         pet.shakeX = shake
         placePanel()
         pet.needsDisplay = true
         updateClickThrough()
 
-        // v7: overlay redraw only while FX exist; ordered out otherwise
-        if fxView.fx.isEmpty {
-            if fxShown {
-                fxView.needsDisplay = true
-                fxWindow.orderOut(nil)
-                fxShown = false
-            }
-        } else {
-            syncFXOverlayFrame()
-            if !fxShown {
-                fxWindow.orderFrontRegardless()
-                fxShown = true
-            }
-            fxView.needsDisplay = true
-        }
+        // v9: overlay visibility handled by the hub after all characters step
     }
 
     /// Pitch (deg above horizontal, forward positive) from the muzzle to the current shot target.
@@ -2056,8 +2147,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: clicks (zero-hop preserved)
 
     func handleSingleClick() {
-        Log.write("single click -> open Grok Bot main chat via grokbot:// (no hop), state=\(state) y=\(Int(pos.y))")
-        GrokBot.openMainChat()
+        Log.write("single click -> open connected bot (no hop), state=\(state) y=\(Int(pos.y)) char=\(record.name)")
+        openConnectedBot()
+    }
+
+    func openConnectedBot() {
+        let t = record.resolvedTarget()
+        BotLauncher.open(mode: t.mode, url: t.url, appPath: t.appPath)
     }
 
     func dropCrash() {
@@ -2070,20 +2166,339 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dropStartY = pos.y + 400
     }
 
-    // MARK: menus
+}
 
-    func buildMenu() -> NSMenu {
+
+// MARK: - v9 Settings store (persisted in UserDefaults)
+
+struct CharacterRecord: Codable, Identifiable, Equatable {
+    var id: String = UUID().uuidString
+    var name: String = "Chibi Ghost #1"
+    /// "ghost" (rigged chibi Ghost) or "custom" (imported PNG)
+    var kind: String = "ghost"
+    var imagePath: String? = nil
+    var visible: Bool = true
+    /// "inherit" (use Connect Bot tab), "grok", "url", or "app"
+    var targetMode: String = "inherit"
+    var targetURL: String = ""
+    var appPath: String = ""
+
+    func resolvedTarget() -> (mode: String, url: String, appPath: String) {
+        if targetMode == "inherit" {
+            let s = SettingsStore.shared
+            return (s.botMode, s.customURL, s.appPath)
+        }
+        return (targetMode, targetURL, appPath)
+    }
+
+    static var supportDir: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = base.appendingPathComponent("GhostBot/characters", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func loadCustomImage(_ r: CharacterRecord) -> NSImage? {
+        guard let p = r.imagePath, let img = NSImage(contentsOfFile: p) else { return nil }
+        return img
+    }
+}
+
+final class SettingsStore: ObservableObject {
+    static let shared = SettingsStore()
+    static let grokMainURL = "grokbot://app/v1/agent?id=b7df32d5-c924-44e6-bb6b-ef2acac0625b"
+    private let d = UserDefaults.standard
+
+    @Published var patrolWalking: Bool { didSet { d.set(patrolWalking, forKey: "v9.patrolWalking"); changed() } }
+    @Published var avoidTyping: Bool { didSet { d.set(avoidTyping, forKey: "v9.avoidTyping"); changed() } }
+    @Published var cursorTracking: Bool { didSet { d.set(cursorTracking, forKey: "v9.cursorTracking"); changed() } }
+    @Published var randomShoot: Bool { didSet { d.set(randomShoot, forKey: "v9.randomShoot"); changed() } }
+    @Published var dragCrash: Bool { didSet { d.set(dragCrash, forKey: "v9.dragCrash"); changed() } }
+    @Published var sizeScale: Double { didSet { d.set(sizeScale, forKey: "v9.sizeScale"); changed() } }
+    @Published var walkSpeed: Double { didSet { d.set(walkSpeed, forKey: "v9.walkSpeed"); changed() } }
+    /// 0 = Rare, 1 = Normal, 2 = Frequent
+    /// 30 or 60
+    @Published var fps: Int { didSet { d.set(fps, forKey: "v9.fps"); changed() } }
+    @Published var shootFrequency: Int { didSet { d.set(shootFrequency, forKey: "v9.shootFrequency"); changed() } }
+    /// "grok", "url", "app"
+    @Published var botMode: String { didSet { d.set(botMode, forKey: "v9.botMode"); changed() } }
+    @Published var customURL: String { didSet { d.set(customURL, forKey: "v9.customURL"); changed() } }
+    @Published var appPath: String { didSet { d.set(appPath, forKey: "v9.appPath"); changed() } }
+    @Published var characters: [CharacterRecord] { didSet { saveCharacters(); changed() } }
+
+    var onChange: (() -> Void)?
+    private func changed() { onChange?() }
+
+    private init() {
+        patrolWalking = d.object(forKey: "v9.patrolWalking") == nil ? true : d.bool(forKey: "v9.patrolWalking")
+        avoidTyping = d.object(forKey: "v9.avoidTyping") == nil ? true : d.bool(forKey: "v9.avoidTyping")
+        cursorTracking = d.object(forKey: "v9.cursorTracking") == nil ? true : d.bool(forKey: "v9.cursorTracking")
+        randomShoot = d.object(forKey: "v9.randomShoot") == nil ? true : d.bool(forKey: "v9.randomShoot")
+        dragCrash = d.object(forKey: "v9.dragCrash") == nil ? true : d.bool(forKey: "v9.dragCrash")
+        let sc = d.double(forKey: "v9.sizeScale")
+        sizeScale = sc == 0 ? 1.0 : min(1.4, max(0.65, sc))
+        let ws = d.double(forKey: "v9.walkSpeed")
+        walkSpeed = ws == 0 ? 72 : min(130, max(40, ws))
+        fps = d.object(forKey: "v9.fps") == nil ? 60 : (d.integer(forKey: "v9.fps") == 30 ? 30 : 60)
+        shootFrequency = d.object(forKey: "v9.shootFrequency") == nil ? 1 : d.integer(forKey: "v9.shootFrequency")
+        botMode = d.string(forKey: "v9.botMode") ?? "grok"
+        customURL = d.string(forKey: "v9.customURL") ?? ""
+        appPath = d.string(forKey: "v9.appPath") ?? ""
+        if let data = d.data(forKey: "v9.characters"),
+           let list = try? JSONDecoder().decode([CharacterRecord].self, from: data), !list.isEmpty {
+            characters = list
+        } else {
+            characters = [CharacterRecord()]
+        }
+    }
+
+    private func saveCharacters() {
+        if let data = try? JSONEncoder().encode(characters) { d.set(data, forKey: "v9.characters") }
+    }
+
+    func nextShotDelay() -> CGFloat {
+        switch shootFrequency {
+        case 0: return CGFloat.random(in: 34...55)
+        case 2: return CGFloat.random(in: 7...13)
+        default: return CGFloat.random(in: 16...30)
+        }
+    }
+}
+
+// MARK: - v9 Bot launcher (any deep link / URL / any Mac app)
+
+enum BotLauncher {
+    @discardableResult
+    static func open(mode: String, url: String, appPath: String) -> Bool {
+        switch mode {
+        case "url":
+            let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let u = URL(string: trimmed), u.scheme != nil else {
+                Log.write("custom bot URL invalid: '\(trimmed)' -> falling back to Grok Bot Main")
+                return GrokBot.openMainChat()
+            }
+            let ok = NSWorkspace.shared.open(u)
+            Log.write("open custom bot URL \(trimmed) -> \(ok)")
+            if !ok { NSSound.beep() }
+            return ok
+        case "app":
+            guard !appPath.isEmpty, FileManager.default.fileExists(atPath: appPath) else {
+                Log.write("connected app missing: '\(appPath)' -> falling back to Grok Bot Main")
+                return GrokBot.openMainChat()
+            }
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: appPath), configuration: cfg) { _, err in
+                if let err = err { Log.write("open app error \(err.localizedDescription)") }
+            }
+            Log.write("open connected app \(appPath)")
+            return true
+        default:
+            return GrokBot.openMainChat()
+        }
+    }
+
+    static func describe(mode: String, url: String, appPath: String) -> String {
+        switch mode {
+        case "url": return url.isEmpty ? "Custom URL (not set)" : url
+        case "app": return appPath.isEmpty ? "Mac App (not chosen)" : FileManager.default.displayName(atPath: appPath)
+        default: return "Grok Bot — Main"
+        }
+    }
+}
+
+// MARK: - v9 Hub: owns characters, shared FX overlay, menus, Settings window
+
+final class AppHub: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
+    var characters: [GhostCharacter] = []
+    var statusItem: NSStatusItem!
+    var timer: Timer?
+    var lastStepTime: TimeInterval = 0
+    var fxWindow: NSWindow!
+    var fxView: FXView!
+    var fxShown = false
+    var settingsWindow: NSWindow?
+    let model = HubModel()
+    /// Character whose right-click menu is open (actions target it).
+    weak var menuTarget: GhostCharacter?
+
+    var primary: GhostCharacter? { characters.first }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Log.write("GhostBot v9 launched (Settings & Character Hub, custom bot connector, multi-character)")
+        setupFXOverlay()
+        let store = SettingsStore.shared
+        for rec in store.characters { spawn(record: rec) }
+        if characters.isEmpty {
+            store.characters = [CharacterRecord()]
+            spawn(record: store.characters[0])
+        }
+        store.onChange = { [weak self] in self?.syncFromStore() }
+        setupStatusItem()
+
+        lastStepTime = ProcessInfo.processInfo.systemUptime
+        restartTimer()
+
+        if CommandLine.arguments.contains("--open-settings") {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.showSettings() }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showSettings()
+        return true
+    }
+
+    // Distributed / URL trigger not needed; --open-settings is supported.
+
+    func spawn(record: CharacterRecord) {
+        let c = GhostCharacter()
+        c.record = record
+        c.slot = characters.count
+        c.hub = self
+        let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        var startX: CGFloat? = nil
+        if c.slot > 0 {
+            // spread buddies across the bottom, alternating sides
+            let frac = [0.12, 0.55, 0.32, 0.72, 0.22, 0.45][(c.slot - 1) % 6]
+            startX = vf.minX + vf.width * CGFloat(frac)
+        }
+        c.start(startX: startX)
+        attachMenu(c)
+        characters.append(c)
+        Log.write("spawned character '\(record.name)' kind=\(record.kind) slot=\(c.slot)")
+    }
+
+    /// Reconciles live characters with the persisted list (add / remove / rename / visibility / image).
+    func syncFromStore() {
+        restartTimer()
+        let list = SettingsStore.shared.characters
+        let ids = Set(list.map { $0.id })
+        for c in characters where !ids.contains(c.record.id) {
+            c.closeCharacter()
+            Log.write("removed character '\(c.record.name)'")
+        }
+        characters.removeAll { !ids.contains($0.record.id) }
+        for rec in list {
+            if let c = characters.first(where: { $0.record.id == rec.id }) {
+                c.record = rec
+            } else {
+                spawn(record: rec)
+            }
+        }
+        // keep primary first, then list order
+        characters.sort { a, b in
+            (list.firstIndex { $0.id == a.record.id } ?? 0) < (list.firstIndex { $0.id == b.record.id } ?? 0)
+        }
+        for (i, c) in characters.enumerated() {
+            c.slot = i
+            c.applySettings()
+        }
+        model.objectWillChange.send()
+    }
+
+    func setupFXOverlay() {
+        let f = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        fxWindow = NSWindow(contentRect: f, styleMask: [.borderless], backing: .buffered, defer: false)
+        fxWindow.isOpaque = false
+        fxWindow.backgroundColor = .clear
+        fxWindow.hasShadow = false
+        fxWindow.level = .statusBar
+        fxWindow.ignoresMouseEvents = true
+        fxWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        fxWindow.isReleasedWhenClosed = false
+        fxWindow.hidesOnDeactivate = false
+        fxView = FXView(frame: NSRect(origin: .zero, size: f.size))
+        fxView.origin = f.origin
+        fxWindow.contentView = fxView
+        fxShown = false
+    }
+
+    func syncFXOverlayFrame() {
+        guard let scr = NSScreen.main else { return }
+        let f = scr.frame
+        if fxWindow.frame != f {
+            fxWindow.setFrame(f, display: false)
+            fxView.frame = NSRect(origin: .zero, size: f.size)
+            fxView.origin = f.origin
+        }
+    }
+
+    var timerFPS = 0
+    func restartTimer() {
+        let f = SettingsStore.shared.fps
+        if timer != nil && timerFPS == f { return }
+        timer?.invalidate()
+        timerFPS = f
+        let t = Timer(timeInterval: 1.0 / Double(f), repeats: true) { [weak self] _ in self?.step() }
+        t.tolerance = 0.001
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        Log.write("animation timer \(f) fps")
+    }
+
+    func step() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = CGFloat(min(max(now - lastStepTime, 0.001), 0.05))
+        lastStepTime = now
+        if !fxView.fx.isEmpty { fxView.fx.step(dt) }
+        for c in characters where !c.hidden { c.step() }
+        if fxView.fx.isEmpty {
+            if fxShown {
+                fxView.needsDisplay = true
+                fxWindow.orderOut(nil)
+                fxShown = false
+            }
+        } else {
+            syncFXOverlayFrame()
+            if !fxShown {
+                fxWindow.orderFrontRegardless()
+                fxShown = true
+            }
+            fxView.needsDisplay = true
+        }
+        model.tick += 1
+    }
+
+    // MARK: Settings window
+
+    @objc func showSettings() {
+        if settingsWindow == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 720),
+                             styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+                             backing: .buffered, defer: false)
+            w.title = "GhostBot"
+            w.titlebarAppearsTransparent = true
+            w.isReleasedWhenClosed = false
+            w.delegate = self
+            let host = NSHostingView(rootView: SettingsRootView(model: model, hub: self))
+            w.contentView = host
+            w.setContentSize(NSSize(width: 600, height: 720))
+            w.center()
+            settingsWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow?.makeKeyAndOrderFront(nil)
+        settingsWindow?.orderFrontRegardless()
+        Log.write("settings window opened")
+    }
+
+    // MARK: Menus
+
+    func buildMenu(target: GhostCharacter?) -> NSMenu {
         let m = NSMenu()
         m.autoenablesItems = false
-        m.addItem(item("Open Grok Bot", #selector(menuOpenGrok)))
+        let settings = item("Open GhostBot Settings…", #selector(menuSettings))
+        settings.keyEquivalent = ","
+        m.addItem(settings)
+        m.addItem(.separator())
+        m.addItem(item("Open Connected Bot", #selector(menuOpenBot)))
+        m.addItem(item("Fire Burst", #selector(menuFireBurst)))
         m.addItem(item("Drop / Crash", #selector(menuDropCrash)))
         m.addItem(item("Walk / Pause", #selector(menuTogglePause)))
-        m.addItem(item("Fire Burst", #selector(menuFireBurst)))
-        let avoid = item("Avoid Typing Bar", #selector(menuToggleAvoidTyping))
-        avoid.state = avoidTypingBar ? .on : .off
-        m.addItem(avoid)
         m.addItem(.separator())
         m.addItem(item("Quit GhostBot", #selector(menuQuit)))
+        m.items.forEach { $0.representedObject = target?.record.id }
         return m
     }
 
@@ -2105,31 +2520,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             b.image = icon
             b.toolTip = "GhostBot"
         }
-        statusItem.menu = buildMenu()
+        statusItem.menu = buildMenu(target: nil)
         statusItem.menu?.delegate = self
+        for c in characters { attachMenu(c) }
     }
 
-    @objc func menuOpenGrok() { GrokBot.openMainChat() }
-    @objc func menuDropCrash() { dropCrash() }
-
-    @objc func menuTogglePause() {
-        paused.toggle()
-        Log.write("paused=\(paused)")
-        if paused { enterIdle() } else { enterWalking() }
+    func attachMenu(_ c: GhostCharacter) {
+        c.pet.menuProvider = { [weak self, weak c] in self?.buildMenu(target: c) ?? NSMenu() }
     }
 
-    @objc func menuFireBurst() {
-        Log.write("menu Fire Burst state=\(state)")
-        switch state {
-        case .dragging, .falling, .crashed, .recovering, .shooting: return
-        default: fireRequested = true
+    func loadImage(_ name: String) -> NSImage {
+        if let url = Bundle.main.url(forResource: name, withExtension: "png"), let img = NSImage(contentsOf: url) {
+            return img
+        }
+        return NSImage(size: NSSize(width: 64, height: 64))
+    }
+
+    func targets(for sender: Any?) -> [GhostCharacter] {
+        if let id = (sender as? NSMenuItem)?.representedObject as? String,
+           let c = characters.first(where: { $0.record.id == id }) { return [c] }
+        return characters
+    }
+
+    @objc func menuSettings() { showSettings() }
+
+    @objc func menuOpenBot() {
+        let t = targets(for: nil)
+        (primary ?? t.first)?.openConnectedBot()
+    }
+
+    @objc func menuDropCrash(_ sender: Any?) {
+        for c in targets(for: sender) where !c.hidden { c.dropCrash() }
+    }
+
+    @objc func menuFireBurst(_ sender: Any?) {
+        for c in targets(for: sender) where !c.hidden && c.record.kind != "custom" {
+            switch c.state {
+            case .dragging, .falling, .crashed, .recovering, .shooting: continue
+            default: c.fireRequested = true
+            }
         }
     }
 
-    @objc func menuToggleAvoidTyping() {
-        avoidTypingBar.toggle()
-        Log.write("avoidTypingBar=\(avoidTypingBar)")
-        if !avoidTypingBar && typingAvoidActive { endTypingAvoidance(reason: "menu off") }
+    @objc func menuTogglePause() {
+        let st = SettingsStore.shared
+        st.patrolWalking.toggle()
+        Log.write("patrolWalking=\(st.patrolWalking)")
     }
 
     @objc func menuQuit() {
@@ -2139,10 +2575,362 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         if let i = menu.item(withTitle: "Walk / Pause") {
-            i.state = paused ? .on : .off
+            i.state = SettingsStore.shared.patrolWalking ? .off : .on
         }
-        if let i = menu.item(withTitle: "Avoid Typing Bar") {
-            i.state = avoidTypingBar ? .on : .off
+    }
+
+    // MARK: Character actions used by the Settings UI
+
+    func addGhostBuddy() {
+        var list = SettingsStore.shared.characters
+        let n = list.filter { $0.kind == "ghost" }.count + 1
+        var r = CharacterRecord()
+        r.name = "Chibi Ghost #\(n)"
+        list.append(r)
+        SettingsStore.shared.characters = list
+    }
+
+    func importCustomCharacter() {
+        NSApp.activate(ignoringOtherApps: true)
+        let p = NSOpenPanel()
+        p.title = "Import Custom Character"
+        p.message = "Choose a transparent PNG to use as a desktop buddy"
+        p.allowedContentTypes = [.png]
+        p.allowsMultipleSelection = false
+        p.canChooseDirectories = false
+        guard p.runModal() == .OK, let url = p.url else { return }
+        var r = CharacterRecord()
+        r.kind = "custom"
+        r.name = url.deletingPathExtension().lastPathComponent
+        let dest = CharacterRecord.supportDir.appendingPathComponent("\(r.id).png")
+        do {
+            try FileManager.default.copyItem(at: url, to: dest)
+            r.imagePath = dest.path
+        } catch {
+            Log.write("import copy failed \(error.localizedDescription); using original path")
+            r.imagePath = url.path
+        }
+        var list = SettingsStore.shared.characters
+        list.append(r)
+        SettingsStore.shared.characters = list
+        Log.write("imported custom character '\(r.name)' from \(url.path)")
+    }
+
+    func chooseApp(completion: (String) -> Void) {
+        NSApp.activate(ignoringOtherApps: true)
+        let p = NSOpenPanel()
+        p.title = "Choose App"
+        p.message = "Pick the Mac app this character should open when clicked"
+        p.directoryURL = URL(fileURLWithPath: "/Applications")
+        p.allowedContentTypes = [.application]
+        p.allowsMultipleSelection = false
+        p.canChooseDirectories = false
+        p.treatsFilePackagesAsDirectories = false
+        if p.runModal() == .OK, let url = p.url { completion(url.path) }
+    }
+}
+
+// MARK: - v9 SwiftUI Settings & Character Hub
+
+final class HubModel: ObservableObject {
+    @Published var tab: Int = 0
+    @Published var tick: Int = 0
+    @Published var testResult: String = ""
+}
+
+struct SettingsRootView: View {
+    @ObservedObject var model: HubModel
+    @ObservedObject var store = SettingsStore.shared
+    var hub: AppHub
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(nsImage: hub.loadImage("part_head"))
+                    .resizable().interpolation(.high).scaledToFit()
+                    .frame(width: 30, height: 30)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("GhostBot Control Center").font(.system(size: 15, weight: .semibold))
+                    Text("Desktop companions · v9.0").font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Picker("", selection: $model.tab) {
+                    Text("Behavior").tag(0)
+                    Text("Connect Bot").tag(1)
+                    Text("Characters").tag(2)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 300)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 30)
+            .padding(.bottom, 12)
+            Divider()
+            Group {
+                switch model.tab {
+                case 1: ConnectBotTab(model: model, store: store, hub: hub)
+                case 2: CharactersTab(model: model, store: store, hub: hub)
+                default: BehaviorTab(model: model, store: store, hub: hub)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .frame(width: 600, height: 720)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+struct Card<Content: View>: View {
+    @ViewBuilder var content: Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) { content }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.primary.opacity(0.08), lineWidth: 1))
+    }
+}
+
+struct BehaviorTab: View {
+    @ObservedObject var model: HubModel
+    @ObservedObject var store: SettingsStore
+    var hub: AppHub
+
+    var status: String {
+        _ = model.tick
+        return hub.primary?.statusText ?? "—"
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                Card {
+                    HStack(spacing: 14) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(LinearGradient(colors: [Color.gray.opacity(0.25), Color.gray.opacity(0.08)], startPoint: .top, endPoint: .bottom))
+                            Image(nsImage: hub.loadImage("part_head"))
+                                .resizable().interpolation(.high).scaledToFit().padding(6)
+                        }
+                        .frame(width: 76, height: 76)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(hub.primary?.record.name ?? "Chibi Ghost #1").font(.system(size: 16, weight: .semibold))
+                            HStack(spacing: 6) {
+                                Circle().fill(status == "Patrolling" ? Color.green : (status == "Avoiding Typing Bar" ? Color.orange : Color.yellow))
+                                    .frame(width: 8, height: 8)
+                                Text(status).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                                Text("· \(hub.characters.count) on screen").font(.system(size: 12)).foregroundStyle(.tertiary)
+                            }
+                            HStack(spacing: 6) {
+                                Button("Open Bot") { hub.primary?.openConnectedBot() }
+                                Button("Fire Burst") { hub.menuFireBurst(nil) }
+                                Button("Drop / Crash") { for c in hub.characters where !c.hidden { c.dropCrash() } }
+                                Button(store.patrolWalking ? "Pause" : "Walk") { store.patrolWalking.toggle() }
+                            }
+                            .controlSize(.small)
+                        }
+                        Spacer()
+                    }
+                }
+
+                Card {
+                    Text("Behavior").font(.system(size: 13, weight: .semibold))
+                    Toggle("Patrol Walking", isOn: $store.patrolWalking)
+                    Toggle("Avoid Typing Bar", isOn: $store.avoidTyping)
+                    Text("Moves aside to a corner while you type near the bottom bar.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary).padding(.leading, 20).padding(.top, -6)
+                    Toggle("Cursor Tracking Eyes & Aim", isOn: $store.cursorTracking)
+                    Toggle("Random Shoot Bursts", isOn: $store.randomShoot)
+                    Toggle("Drag & Crash Physics", isOn: $store.dragCrash)
+                }
+                .toggleStyle(.switch)
+
+                Card {
+                    Text("Motion & Shooting").font(.system(size: 13, weight: .semibold))
+                    sliderRow("Character Size", value: $store.sizeScale, range: 0.65...1.40, label: String(format: "%.2fx", store.sizeScale))
+                    sliderRow("Walk Speed", value: $store.walkSpeed, range: 40...130, label: "\(Int(store.walkSpeed)) pt/s")
+                    HStack {
+                        Text("Frame Rate").frame(width: 130, alignment: .leading)
+                        Picker("", selection: $store.fps) {
+                            Text("30 fps").tag(30)
+                            Text("60 fps (smooth)").tag(60)
+                        }
+                        .pickerStyle(.segmented).labelsHidden()
+                    }
+                    HStack {
+                        Text("Shoot Frequency").frame(width: 130, alignment: .leading)
+                        Picker("", selection: $store.shootFrequency) {
+                            Text("Rare").tag(0)
+                            Text("Normal").tag(1)
+                            Text("Frequent").tag(2)
+                        }
+                        .pickerStyle(.segmented).labelsHidden()
+                    }
+                }
+            }
+            .padding(18)
+        }
+    }
+
+    func sliderRow(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, label: String) -> some View {
+        HStack {
+            Text(title).frame(width: 130, alignment: .leading)
+            Slider(value: value, in: range)
+            Text(label).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary).frame(width: 64, alignment: .trailing)
+        }
+    }
+}
+
+struct ConnectBotTab: View {
+    @ObservedObject var model: HubModel
+    @ObservedObject var store: SettingsStore
+    var hub: AppHub
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                Card {
+                    Text("When a character is clicked, open:").font(.system(size: 13, weight: .semibold))
+                    Picker("", selection: $store.botMode) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Grok Bot — Main")
+                            Text("grokbot:// deep link to your Main chat (default)").font(.system(size: 11)).foregroundStyle(.secondary)
+                        }.tag("grok")
+                        Text("Custom Bot / Deep Link URL").tag("url")
+                        Text("Any Mac App").tag("app")
+                    }
+                    .pickerStyle(.radioGroup)
+                    .labelsHidden()
+
+                    if store.botMode == "url" {
+                        TextField("e.g. grokbot://app/v1/agent?id=…, claude://, chatgpt://, https://…", text: $store.customURL)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    if store.botMode == "app" {
+                        HStack {
+                            TextField("/Applications/…app", text: $store.appPath).textFieldStyle(.roundedBorder)
+                            Button("Choose App…") { hub.chooseApp { store.appPath = $0 } }
+                        }
+                        if !store.appPath.isEmpty {
+                            HStack(spacing: 8) {
+                                Image(nsImage: NSWorkspace.shared.icon(forFile: store.appPath)).resizable().frame(width: 22, height: 22)
+                                Text(FileManager.default.displayName(atPath: store.appPath)).font(.system(size: 12))
+                            }
+                        }
+                    }
+                }
+                Card {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Current target").font(.system(size: 12)).foregroundStyle(.secondary)
+                            Text(BotLauncher.describe(mode: store.botMode, url: store.customURL, appPath: store.appPath))
+                                .font(.system(size: 13, weight: .medium)).lineLimit(2).truncationMode(.middle)
+                        }
+                        Spacer()
+                        Button("Test Action") {
+                            let ok = BotLauncher.open(mode: store.botMode, url: store.customURL, appPath: store.appPath)
+                            model.testResult = ok ? "Opened ✓" : "Could not open"
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    if !model.testResult.isEmpty {
+                        Text(model.testResult).font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                    Text("Each character can override this target in the Characters tab.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            }
+            .padding(18)
+        }
+    }
+}
+
+struct CharactersTab: View {
+    @ObservedObject var model: HubModel
+    @ObservedObject var store: SettingsStore
+    var hub: AppHub
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(spacing: 10) {
+                    ForEach($store.characters) { $rec in
+                        CharacterRow(rec: $rec, hub: hub, canRemove: store.characters.first?.id != rec.id, tick: model.tick)
+                    }
+                }
+                .padding(18)
+            }
+            Divider()
+            HStack {
+                Button { hub.addGhostBuddy() } label: { Label("Add Ghost Buddy", systemImage: "plus") }
+                Button { hub.importCustomCharacter() } label: { Label("Import Custom Character (PNG)", systemImage: "photo") }
+                Spacer()
+            }
+            .padding(14)
+        }
+    }
+}
+
+struct CharacterRow: View {
+    @Binding var rec: CharacterRecord
+    var hub: AppHub
+    var canRemove: Bool
+    var tick: Int
+
+    var portrait: NSImage {
+        if rec.kind == "custom", let img = CharacterRecord.loadCustomImage(rec) { return img }
+        return hub.loadImage("part_head")
+    }
+
+    var liveStatus: String {
+        _ = tick
+        return hub.characters.first { $0.record.id == rec.id }?.statusText ?? "—"
+    }
+
+    var body: some View {
+        Card {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.gray.opacity(0.15))
+                    Image(nsImage: portrait).resizable().interpolation(.high).scaledToFit().padding(4)
+                }
+                .frame(width: 52, height: 52)
+                VStack(alignment: .leading, spacing: 4) {
+                    TextField("Name", text: $rec.name).textFieldStyle(.roundedBorder).frame(maxWidth: 220)
+                    Text("\(rec.kind == "custom" ? "Imported PNG" : "Rigged Chibi Ghost") · \(liveStatus)")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("Visible", isOn: $rec.visible).toggleStyle(.switch).controlSize(.small)
+                if canRemove {
+                    Button(role: .destructive) {
+                        let id = rec.id
+                        SettingsStore.shared.characters.removeAll { $0.id == id }
+                    } label: { Image(systemName: "trash") }
+                    .help("Remove this character")
+                }
+            }
+            HStack {
+                Text("Opens").font(.system(size: 12)).foregroundStyle(.secondary)
+                Picker("", selection: $rec.targetMode) {
+                    Text("Same as Connect Bot").tag("inherit")
+                    Text("Grok Bot — Main").tag("grok")
+                    Text("Custom URL").tag("url")
+                    Text("Mac App").tag("app")
+                }
+                .labelsHidden()
+                .frame(width: 190)
+                if rec.targetMode == "url" {
+                    TextField("claude:// or https://…", text: $rec.targetURL).textFieldStyle(.roundedBorder)
+                }
+                if rec.targetMode == "app" {
+                    Text(rec.appPath.isEmpty ? "No app chosen" : FileManager.default.displayName(atPath: rec.appPath))
+                        .font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                    Button("Choose App…") { hub.chooseApp { rec.appPath = $0 } }.controlSize(.small)
+                }
+                Spacer()
+            }
         }
     }
 }
@@ -2151,6 +2939,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-let delegate = AppDelegate()
+let delegate = AppHub()
 app.delegate = delegate
 app.run()
