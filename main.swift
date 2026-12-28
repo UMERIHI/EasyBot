@@ -203,6 +203,17 @@ final class PetView: NSView {
     var padX: CGFloat = 0
     var effects = ShotEffects()
 
+    /// v7: signed horizontal scale while a smooth turn is animating (nil = use facingLeft).
+    var turnScaleX: CGFloat? = nil
+    /// v7: measured visual bbox midpoint of the assembled neutral rig (rig x 124...347 -> 235.5).
+    /// Mirroring around this axis keeps the silhouette fixed in place: zero sideways jump on flip.
+    static let visualCenterRigX: CGFloat = 235.5
+    /// v7: crash sprite bbox midpoint (rig x 54...487 -> 270.5).
+    static let crashCenterRigX: CGFloat = 270.5
+
+    /// View-space x of the mirror axis for the standing rig.
+    var visualPivotX: CGFloat { padX + PetView.visualCenterRigX * (rigSide / PetView.rigCanvas) }
+
     var onSingleClick: (() -> Void)?
     var onDoubleClick: (() -> Void)?
     var menuProvider: (() -> NSMenu)?
@@ -234,12 +245,15 @@ final class PetView: NSView {
 
         let side = rigSide
         let scale = side / PetView.rigCanvas
-        let cxMid = padX + side / 2
+        // v7: mirror around the character's true visual center (not the 512-canvas center)
+        let pivotRig = pose.crashed ? PetView.crashCenterRigX : PetView.visualCenterRigX
+        let cxMid = padX + pivotRig * scale
+        let faceSign: CGFloat = turnScaleX ?? (facingLeft ? -1 : 1)
 
         ctx.saveGState()
         ctx.translateBy(x: cxMid + shakeX, y: bob)
         ctx.rotate(by: tilt)
-        ctx.scaleBy(x: (facingLeft ? -1 : 1) * squashX, y: squashY)
+        ctx.scaleBy(x: faceSign * squashX, y: squashY)
         ctx.translateBy(x: -cxMid, y: 0)
 
         if pose.crashed {
@@ -325,8 +339,7 @@ final class PetView: NSView {
 
         ctx.restoreGState()
 
-        // 8. Shell casings, tracers and smoke live in unmirrored view coordinates
-        drawShotEffects(in: ctx)
+        // 8. v7: tracers, shells, smoke and impacts are drawn on the full-screen click-through overlay
     }
 
     // MARK: v6 calibration (measured from part_head.png 272x406 and part_arm_gun.png 122x314)
@@ -581,6 +594,162 @@ final class PetView: NSView {
     }
 }
 
+
+// MARK: - v7 full-screen click-through FX overlay (tracers, shells, smoke, impacts)
+
+struct OverlayTracer {
+    var sx: CGFloat; var sy: CGFloat
+    var tx: CGFloat; var ty: CGFloat
+    var age: CGFloat
+    var dur: CGFloat
+}
+
+struct ImpactFX {
+    var x: CGFloat; var y: CGFloat
+    var age: CGFloat
+    /// spark burst lasts ~0.25s, scorch mark fades out by ~2.5s
+    static let sparkDur: CGFloat = 0.25
+    static let markDur: CGFloat = 2.5
+    var rays: [CGFloat]
+}
+
+final class FXOverlay {
+    var tracers: [OverlayTracer] = []
+    var impacts: [ImpactFX] = []
+    var shells: [ShellFX] = []
+    var smoke: [SmokeFX] = []
+
+    var isEmpty: Bool { tracers.isEmpty && impacts.isEmpty && shells.isEmpty && smoke.isEmpty }
+
+    func step(_ dt: CGFloat) {
+        var arrived: [OverlayTracer] = []
+        for i in tracers.indices {
+            tracers[i].age += dt
+            if tracers[i].age >= tracers[i].dur { arrived.append(tracers[i]) }
+        }
+        tracers.removeAll { $0.age >= $0.dur }
+        for t in arrived {
+            var rays: [CGFloat] = []
+            for k in 0..<7 { rays.append(CGFloat(k) * (2 * .pi / 7) + CGFloat.random(in: -0.3...0.3)) }
+            impacts.append(ImpactFX(x: t.tx, y: t.ty, age: 0, rays: rays))
+            Log.write(String(format: "impact at screen (%.0f, %.0f)", t.tx, t.ty))
+        }
+        for i in impacts.indices { impacts[i].age += dt }
+        impacts.removeAll { $0.age >= ImpactFX.markDur }
+
+        for i in shells.indices {
+            shells[i].vy -= 900 * dt
+            shells[i].x += shells[i].vx * dt
+            shells[i].y += shells[i].vy * dt
+            shells[i].rot += shells[i].vr * dt
+            shells[i].life -= dt
+        }
+        shells.removeAll { $0.life <= 0 }
+        for i in smoke.indices {
+            smoke[i].x += smoke[i].vx * dt
+            smoke[i].y += smoke[i].vy * dt
+            smoke[i].r += 5.5 * dt
+            smoke[i].life -= dt
+        }
+        smoke.removeAll { $0.life <= 0 }
+    }
+
+    func draw(in ctx: CGContext) {
+        // impact scorch marks + spark bursts
+        for im in impacts {
+            let markA = max(0, min(1, (ImpactFX.markDur - im.age) / 0.9))
+            ctx.saveGState()
+            ctx.setFillColor(NSColor(calibratedRed: 0.10, green: 0.08, blue: 0.07, alpha: 0.62 * markA).cgColor)
+            ctx.fillEllipse(in: CGRect(x: im.x - 4.2, y: im.y - 3.2, width: 8.4, height: 6.4))
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.35, green: 0.30, blue: 0.26, alpha: 0.55 * markA).cgColor)
+            ctx.setLineWidth(1.2)
+            ctx.strokeEllipse(in: CGRect(x: im.x - 6.0, y: im.y - 4.6, width: 12.0, height: 9.2))
+            ctx.restoreGState()
+
+            if im.age < ImpactFX.sparkDur {
+                let u = im.age / ImpactFX.sparkDur
+                let a = 1 - u
+                let inner = 3 + 16 * u
+                let outer = inner + 9 * (1 - 0.4 * u)
+                ctx.saveGState()
+                ctx.setLineCap(.round)
+                for (k, r) in im.rays.enumerated() {
+                    let len = (k % 2 == 0) ? outer : inner + (outer - inner) * 0.55
+                    ctx.setStrokeColor(NSColor(calibratedRed: 1.0, green: k % 2 == 0 ? 0.86 : 0.62, blue: 0.25, alpha: 0.95 * a).cgColor)
+                    ctx.setLineWidth(k % 2 == 0 ? 2.2 : 1.6)
+                    ctx.move(to: CGPoint(x: im.x + cos(r) * inner * 0.45, y: im.y + sin(r) * inner * 0.45))
+                    ctx.addLine(to: CGPoint(x: im.x + cos(r) * len, y: im.y + sin(r) * len))
+                    ctx.strokePath()
+                }
+                let cr = 7 * (1 - u) + 1.5
+                ctx.setFillColor(NSColor(calibratedRed: 1, green: 0.98, blue: 0.85, alpha: a).cgColor)
+                ctx.fillEllipse(in: CGRect(x: im.x - cr, y: im.y - cr, width: cr * 2, height: cr * 2))
+                ctx.restoreGState()
+            }
+        }
+
+        // glowing tracer bolts travelling from muzzle to target
+        for t in tracers {
+            let u = max(0, min(1, t.age / max(t.dur, 0.001)))
+            let dx = t.tx - t.sx, dy = t.ty - t.sy
+            let len = max(hypot(dx, dy), 0.001)
+            let ux = dx / len, uy = dy / len
+            let headD = len * u
+            let bolt: CGFloat = min(90, len * 0.35)
+            let tailD = max(0, headD - bolt)
+            let head = CGPoint(x: t.sx + ux * headD, y: t.sy + uy * headD)
+            let tail = CGPoint(x: t.sx + ux * tailD, y: t.sy + uy * tailD)
+            ctx.saveGState()
+            ctx.setLineCap(.round)
+            ctx.setStrokeColor(NSColor(calibratedRed: 1.0, green: 0.66, blue: 0.16, alpha: 0.45).cgColor)
+            ctx.setLineWidth(6.0)
+            ctx.move(to: tail); ctx.addLine(to: head); ctx.strokePath()
+            ctx.setStrokeColor(NSColor(calibratedRed: 1.0, green: 0.80, blue: 0.30, alpha: 0.85).cgColor)
+            ctx.setLineWidth(3.2)
+            ctx.move(to: tail); ctx.addLine(to: head); ctx.strokePath()
+            ctx.setStrokeColor(NSColor(calibratedRed: 1.0, green: 0.98, blue: 0.82, alpha: 1.0).cgColor)
+            ctx.setLineWidth(1.5)
+            ctx.move(to: tail); ctx.addLine(to: head); ctx.strokePath()
+            ctx.restoreGState()
+        }
+
+        for s in shells {
+            let a = max(0, min(1, s.life / 0.25))
+            ctx.saveGState()
+            ctx.translateBy(x: s.x, y: s.y)
+            ctx.rotate(by: s.rot)
+            let r = CGRect(x: -1.6, y: -3.4, width: 3.2, height: 6.8)
+            ctx.setFillColor(NSColor(calibratedRed: 0.95, green: 0.78, blue: 0.28, alpha: a).cgColor)
+            ctx.fill(r)
+            ctx.setStrokeColor(NSColor(calibratedRed: 0.45, green: 0.32, blue: 0.08, alpha: a).cgColor)
+            ctx.setLineWidth(0.7)
+            ctx.stroke(r)
+            ctx.restoreGState()
+        }
+        for p in smoke {
+            let a = max(0, min(1, p.life / p.maxLife)) * 0.55
+            ctx.setFillColor(NSColor(calibratedWhite: 0.82, alpha: a).cgColor)
+            ctx.fillEllipse(in: CGRect(x: p.x - p.r, y: p.y - p.r, width: p.r * 2, height: p.r * 2))
+        }
+    }
+}
+
+final class FXView: NSView {
+    var fx = FXOverlay()
+    /// Screen-space origin of this overlay window (to convert screen -> view coords).
+    var origin = NSPoint.zero
+    override var isFlipped: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.saveGState()
+        ctx.translateBy(x: -origin.x, y: -origin.y)
+        fx.draw(in: ctx)
+        ctx.restoreGState()
+    }
+}
+
 // MARK: - Controller
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -650,7 +819,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var headroom: CGFloat { size * 0.28 }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Log.write("GhostBot v6 launched (stop-check-turn patrol, cursor tracking eyes & aim, shoot bursts)")
+        Log.write("GhostBot v7 launched (smooth stop-look-turn, centered flip, right-edge clearance, full-screen target shooting)")
         let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         pos = NSPoint(x: vf.maxX - size - 8, y: vf.minY)
 
@@ -690,6 +859,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.onDragEnded = { [weak self] in self?.endDrag() }
 
         panel.orderFrontRegardless()
+        setupFXOverlay()
         setupStatusItem()
         pet.facingLeft = true
         enterWalking()
@@ -699,6 +869,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         t.tolerance = 0.002
         RunLoop.main.add(t, forMode: .common)
         timer = t
+    }
+
+    func setupFXOverlay() {
+        let f = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        fxWindow = NSWindow(contentRect: f, styleMask: [.borderless], backing: .buffered, defer: false)
+        fxWindow.isOpaque = false
+        fxWindow.backgroundColor = .clear
+        fxWindow.hasShadow = false
+        fxWindow.level = .statusBar
+        fxWindow.ignoresMouseEvents = true
+        fxWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        fxWindow.isReleasedWhenClosed = false
+        fxWindow.hidesOnDeactivate = false
+        fxView = FXView(frame: NSRect(origin: .zero, size: f.size))
+        fxView.origin = f.origin
+        fxWindow.contentView = fxView
+        // stays ordered out until there is something to draw (zero idle cost)
+        fxShown = false
+    }
+
+    func syncFXOverlayFrame() {
+        guard let scr = NSScreen.main else { return }
+        let f = scr.frame
+        if fxWindow.frame != f {
+            fxWindow.setFrame(f, display: false)
+            fxView.frame = NSRect(origin: .zero, size: f.size)
+            fxView.origin = f.origin
+        }
     }
 
     func loadImage(_ name: String) -> NSImage {
@@ -757,6 +955,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var smokeEmitClock: CGFloat = 0
     var resumeAfterShotPaused = false
 
+    // ---------- v7: full-screen click-through FX overlay
+    var fxWindow: NSWindow!
+    var fxView: FXView!
+    var fxShown = false
+
+    // ---------- v7: smooth animated turn (squash-flip around the true visual center)
+    let turnDur: CGFloat = 0.28
+    var turnActive = false
+    var turnT: CGFloat = 0
+    var turnFromLeft = true
+    var turnToLeft = false
+    var turnSwitched = false
+
+    // ---------- v7: check phases (look -> turn -> settle)
+    var checkPhase = 0
+    let lookDur: CGFloat = 1.0
+    let postTurnSettle: CGFloat = 0.2
+
+    // ---------- v7: shooting targets (screen coordinates)
+    var shotTargets: [NSPoint] = []
+    var burstTarget = NSPoint.zero
+    var shotTargetBehind = false
+
+    /// Right-edge margin: the green Grok Bot desktop mascot sits at screen x ~1983...2042 pt
+    /// (measured from a live screenshot, 2056 pt wide screen). Ghost's visible right edge is
+    /// ~95 pt right of pos.x, so stopping at maxX - 180 keeps him ~10 pt clear of the mascot.
+    let rightEdgeMargin: CGFloat = 180
+
     func approach(_ v: CGFloat, _ target: CGFloat, _ dt: CGFloat, tau: CGFloat) -> CGFloat {
         v + (target - v) * (1 - exp(-dt / max(tau, 0.001)))
     }
@@ -778,6 +1004,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         checkKind = kind
         checkDur = CGFloat.random(in: 1.2...2.2)
         turnedInCheck = false
+        checkPhase = 0
         currentSpeed = 0
         settleTime = 0
         wantRandomPause = false
@@ -789,11 +1016,113 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stateTime = 0
         shootT = 0
         shotsFired = 0
-        shootPitch = CGFloat.random(in: -25...35)
         fireRequested = false
         currentSpeed = 0
         resumeAfterShotPaused = paused
-        Log.write("fire burst start pitch=\(Int(shootPitch)) facingLeft=\(pet.facingLeft)")
+        pickBurstTarget()
+        Log.write("fire burst start target=(\(Int(burstTarget.x)),\(Int(burstTarget.y))) behind=\(shotTargetBehind) facingLeft=\(pet.facingLeft)")
+    }
+
+    /// v7: choose a random on-screen target 250...900 pt away from Ghost, above the bottom bar,
+    /// on either side, plus 3 nearby impact points so the burst sprays a small pattern.
+    func pickBurstTarget() {
+        let vf = screenFrame()
+        let scale = size / PetView.rigCanvas
+        let cx = pos.x + PetView.visualCenterRigX * scale
+        let muzzleY = pos.y + 34
+        let margin: CGFloat = 40
+        let minX = vf.minX + margin
+        let maxX = vf.maxX - margin
+        let minY = vf.minY + 60
+        let maxY = vf.maxY - margin
+
+        var best = NSPoint(x: cx, y: muzzleY)
+        var found = false
+        for _ in 0..<24 {
+            let side: CGFloat = Bool.random() ? -1 : 1
+            let dx = side * CGFloat.random(in: 250...900)
+            let dy = CGFloat.random(in: 30...560)
+            let tx = cx + dx
+            let ty = muzzleY + dy
+            if tx < minX || tx > maxX || ty > maxY { continue }
+            best = NSPoint(x: tx, y: max(minY, ty))
+            found = true
+            break
+        }
+        if !found {
+            // fallback: aim toward whichever side has more room
+            let side: CGFloat = (cx - vf.minX) > (vf.maxX - cx) ? -1 : 1
+            let tx = min(maxX, max(minX, cx + side * 320))
+            best = NSPoint(x: tx, y: min(maxY, muzzleY + 180))
+        }
+        burstTarget = best
+        shotTargetBehind = (best.x < cx - 4 && !pet.facingLeft) || (best.x > cx + 4 && pet.facingLeft)
+
+        // 3 nearby target points spread perpendicular to the shot line (~ +/- 6..12 degrees)
+        let vx = best.x - cx, vy = best.y - muzzleY
+        let len = max(hypot(vx, vy), 1)
+        let px = -vy / len, py = vx / len
+        let spreadDeg = CGFloat.random(in: 6...12)
+        let spread = len * tan(spreadDeg * .pi / 180)
+        let order: [CGFloat] = Bool.random() ? [-1, 0.15, 1] : [1, -0.15, -1]
+        shotTargets = order.map { k in
+            NSPoint(x: min(vf.maxX - 12, max(vf.minX + 12, best.x + px * spread * k)),
+                    y: min(vf.maxY - 12, max(vf.minY + 20, best.y + py * spread * k)))
+        }
+        shootPitch = 0
+    }
+
+    // ---------- v7 turn animation
+
+    func startTurn(toLeft: Bool, reason: String) {
+        if turnActive || pet.facingLeft == toLeft { return }
+        turnActive = true
+        turnT = 0
+        turnFromLeft = pet.facingLeft
+        turnToLeft = toLeft
+        turnSwitched = false
+        // neutral stance before pivoting: both boots side by side
+        legSwingBlend = 0
+        walkPhase = 0
+        Log.write("turn start -> facingLeft=\(toLeft) (\(reason)) x=\(Int(pos.x))")
+    }
+
+    func smoothstep(_ t: CGFloat) -> CGFloat {
+        let u = max(0, min(1, t))
+        return u * u * (3 - 2 * u)
+    }
+
+    /// Advances the turn; returns the small weight-shift bounce (pt) for this frame.
+    func updateTurn(_ dt: CGFloat) -> CGFloat {
+        guard turnActive else {
+            pet.turnScaleX = nil
+            return 0
+        }
+        turnT += dt
+        let u = min(1, turnT / turnDur)
+        let fromSign: CGFloat = turnFromLeft ? -1 : 1
+        let toSign: CGFloat = turnToLeft ? -1 : 1
+        if u < 0.5 {
+            let k = smoothstep(u / 0.5)
+            pet.turnScaleX = fromSign * (1 + (0.12 - 1) * k)
+        } else {
+            if !turnSwitched {
+                turnSwitched = true
+                pet.facingLeft = turnToLeft
+            }
+            let k = smoothstep((u - 0.5) / 0.5)
+            pet.turnScaleX = toSign * (0.12 + (1 - 0.12) * k)
+        }
+        let bounce = 2.0 * sin(u * .pi)
+        if u >= 1 {
+            turnActive = false
+            pet.facingLeft = turnToLeft
+            pet.turnScaleX = nil
+            walkPhase = 0
+            legSwingBlend = 0
+            Log.write("turn done facingLeft=\(pet.facingLeft) (smooth squash-flip, centered pivot)")
+        }
+        return bounce
     }
 
     func resumePatrol() {
@@ -824,30 +1153,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var dirX = m.dir.0
         let dirY = -m.dir.1
         if pet.facingLeft {
-            vx = padX + size - (vx - padX)
+            // v7: same mirror axis as the renderer (true visual center)
+            vx = 2 * pet.visualPivotX - vx
             dirX = -dirX
         }
         return (CGPoint(x: vx, y: vy), atan2(dirY, dirX))
     }
 
-    func spawnShot(pose: RigPose) {
+    /// Screen-space muzzle point and barrel angle for the current pose.
+    func muzzleOnScreen(pose: RigPose) -> (p: CGPoint, angle: CGFloat) {
         let m = muzzleInView(pose: pose)
-        let a = m.angle
-        let fx = cos(a), fy = sin(a)
-        pet.effects.tracers.append(TracerFX(x: m.p.x + fx * 70, y: m.p.y + fy * 70, vx: fx * 1500, vy: fy * 1500,
-                                           angle: a, length: 64, life: 0.11, maxLife: 0.11))
+        let o = panel.frame.origin
+        return (CGPoint(x: o.x + m.p.x, y: o.y + m.p.y), m.angle)
+    }
+
+    func spawnShot(pose: RigPose) {
+        let m = muzzleOnScreen(pose: pose)
+        let idx = max(0, min(shotTargets.count - 1, shotsFired - 1))
+        let target = shotTargets.isEmpty ? burstTarget : shotTargets[idx]
+        let dist = hypot(target.x - m.p.x, target.y - m.p.y)
+        let dur = max(0.14, min(0.22, 0.12 + dist / 6000))
+        fxView.fx.tracers.append(OverlayTracer(sx: m.p.x, sy: m.p.y, tx: target.x, ty: target.y, age: 0, dur: dur))
         let back: CGFloat = pet.facingLeft ? 1 : -1
-        for _ in 0..<1 {
-            pet.effects.shells.append(ShellFX(x: m.p.x - fx * 34, y: m.p.y - fy * 34 + 6,
-                                              vx: back * CGFloat.random(in: 55...95),
-                                              vy: CGFloat.random(in: 150...210),
-                                              rot: CGFloat.random(in: 0...6), vr: CGFloat.random(in: 14...24),
-                                              life: 0.85))
-        }
+        let fx = cos(m.angle), fy = sin(m.angle)
+        fxView.fx.shells.append(ShellFX(x: m.p.x - fx * 34, y: m.p.y - fy * 34 + 6,
+                                        vx: back * CGFloat.random(in: 55...95),
+                                        vy: CGFloat.random(in: 150...210),
+                                        rot: CGFloat.random(in: 0...6), vr: CGFloat.random(in: 14...24),
+                                        life: 0.85))
         flashLeft = 2.0 / 30.0 + 0.001
         recoil = 1
         recoilVel = 0
-        Log.write("shot \(shotsFired) muzzle=(\(Int(m.p.x)),\(Int(m.p.y))) angle=\(Int(a * 180 / .pi))")
+        let shotAngle = atan2(target.y - m.p.y, target.x - m.p.x)
+        Log.write("shot \(shotsFired) muzzleScreen=(\(Int(m.p.x)),\(Int(m.p.y))) target=(\(Int(target.x)),\(Int(target.y))) dist=\(Int(dist)) travel=\(String(format: "%.2f", dur))s aim=\(Int(shotAngle * 180 / .pi))deg pitch=\(Int(aimPitch))")
     }
 
     func updateClickThrough() {
@@ -996,7 +1334,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var shake: CGFloat = 0
 
         let leftEdge = vf.minX + 8
-        let rightEdge = vf.maxX - size - 8
+        let rightEdge = vf.maxX - rightEdgeMargin
 
         // Cursor proximity (global mouse location needs no Accessibility permission)
         let mouse = NSEvent.mouseLocation
@@ -1005,7 +1343,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         cursorDY = mouse.y - hp.y
         cursorDist = hypot(cursorDX, cursorDY)
 
-        if !pet.effects.isEmpty { pet.effects.step(dt) }
+        // v7: advance the turn animation (applies in every state)
+        let turnBounce = updateTurn(dt)
+
+        // v7: advance full-screen FX
+        if !fxView.fx.isEmpty { fxView.fx.step(dt) }
 
         switch state {
         case .walking, .idle, .checking, .alert, .shooting:
@@ -1014,7 +1356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             var remaining = pet.facingLeft ? (pos.x - leftEdge) : (rightEdge - pos.x)
 
             // ---- transitions into shooting / alert ----
-            if fireRequested && state != .shooting {
+            if fireRequested && state != .shooting && !turnActive {
                 beginShooting()
             }
 
@@ -1084,17 +1426,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
 
             case .checking:
+                // v7: stop (boots planted, neutral phase) -> look around ~1.0s -> smooth turn -> settle -> walk
                 currentSpeed = 0
                 pos.y = ground
-                if stateTime >= checkDur {
-                    Log.write("check done -> walk facingLeft=\(pet.facingLeft)")
-                    patrolClock = 0
-                    randomPauseIn = CGFloat.random(in: 8...15)
-                    resumePatrol()
-                } else if checkKind == .edge && !turnedInCheck && stateTime >= checkDur - 0.25 {
-                    pet.facingLeft.toggle()
-                    turnedInCheck = true
-                    Log.write("edge turn -> facingLeft=\(pet.facingLeft)")
+                if checkPhase == 0 {
+                    if stateTime >= lookDur && legSwingBlend == 0 {
+                        walkPhase = 0
+                        if checkKind == .edge {
+                            Log.write("look-around done at edge x=\(Int(pos.x)) -> turning")
+                            startTurn(toLeft: !pet.facingLeft, reason: "edge")
+                            turnedInCheck = true
+                            checkPhase = 1
+                        } else {
+                            Log.write("check done -> walk facingLeft=\(pet.facingLeft) walkPhase=0")
+                            patrolClock = 0
+                            randomPauseIn = CGFloat.random(in: 8...15)
+                            resumePatrol()
+                        }
+                    }
+                } else if checkPhase == 1 {
+                    if !turnActive {
+                        checkPhase = 2
+                        settleTime = 0
+                        walkPhase = 0
+                    }
+                } else {
+                    settleTime += dt
+                    walkPhase = 0
+                    if settleTime >= postTurnSettle {
+                        Log.write("check done -> walk facingLeft=\(pet.facingLeft) walkPhase=0 (settled)")
+                        patrolClock = 0
+                        randomPauseIn = CGFloat.random(in: 8...15)
+                        resumePatrol()
+                    }
                 }
 
             case .alert:
@@ -1108,11 +1472,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     walkPhase += sd / strideLength
                     moving = sd > 0.001
                 }
-                if abs(cursorDX) > 12 {
+                if abs(cursorDX) > 12 && !turnActive {
                     let wantLeft = cursorDX < 0
                     if pet.facingLeft != wantLeft {
-                        pet.facingLeft = wantLeft
-                        Log.write("alert turn facingLeft=\(wantLeft)")
+                        // v7: smooth centered turn instead of an instant mirror snap
+                        startTurn(toLeft: wantLeft, reason: "alert cursor")
                     }
                 }
 
@@ -1125,7 +1489,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     walkPhase += sd / strideLength
                     moving = sd > 0.001
                 }
-                shootT += dt
+                // v7: if the target is behind, turn smoothly to face it before raising the rifle
+                if shotTargetBehind && !turnActive && currentSpeed <= 1 {
+                    let scale = size / PetView.rigCanvas
+                    let cx = pos.x + PetView.visualCenterRigX * scale
+                    startTurn(toLeft: burstTarget.x < cx, reason: "face shot target")
+                    shotTargetBehind = false
+                }
+                let facingTarget: Bool = {
+                    let scale = size / PetView.rigCanvas
+                    let cx = pos.x + PetView.visualCenterRigX * scale
+                    return !((burstTarget.x < cx - 4 && !pet.facingLeft) || (burstTarget.x > cx + 4 && pet.facingLeft))
+                }()
+                if !turnActive && facingTarget && currentSpeed <= 1 {
+                    shootT += dt
+                }
                 // timeline: settle/raise 0.32s, 3 shots 0.16s apart, hold 0.45s, lower 0.3s
                 let firstShot: CGFloat = 0.34
                 if shotsFired < 3 && shootT >= firstShot + CGFloat(shotsFired) * 0.16 {
@@ -1157,6 +1535,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             legSwingBlend = approach(legSwingBlend, blendTarget, dt, tau: 0.085)
             if state != .walking && currentSpeed <= 0.5 && legSwingBlend < 0.03 { legSwingBlend = 0 }
             if legSwingBlend < 0.015 && blendTarget == 0 { legSwingBlend = 0 }
+            // v7: once fully stopped with legs settled, reset to the neutral stance so the next
+            // stride (especially the first one after a turn) starts with both boots side by side.
+            if legSwingBlend == 0 && blendTarget == 0 && state != .walking {
+                if walkPhase != 0 {
+                    Log.write(String(format: "neutral stance reset walkPhase %.2f -> 0 (state %@)", walkPhase, "\(state)"))
+                }
+                walkPhase = 0
+            }
             let b = legSwingBlend
 
             let speedAmp = b
@@ -1185,12 +1571,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pose.frontArmDeg = walkFrontArm + br * 1.6 * still
             pose.backArmDeg = walkBackArm - br * 2.0 * still
 
-            // ---- checking: cute look left / right head tilt ----
-            if state == .checking {
-                let u = min(1, stateTime / max(0.3, checkDur - 0.25))
-                // two glances: one way, then the other
+            // ---- checking: visible look-around (head tilt + bob), eyes handled below ----
+            if state == .checking && checkPhase == 0 {
+                let u = min(1, stateTime / lookDur)
+                // ease in/out so the glance starts and ends from a neutral head
+                let env = sin(min(1, u) * .pi)
                 let glance = sin(u * 2.0 * .pi)
-                pose.headTiltDeg += glance * 9.0
+                pose.headTiltDeg += glance * 15.0 * (0.35 + 0.65 * env)
+                pose.headBob += abs(glance) * 3.0
             }
 
             // ---- alert: face cursor, aim rifle, tracking eyes ----
@@ -1214,9 +1602,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else {
                     aimTarget = 0
                 }
-                pitchTarget = shootPitch
-                // raise starts after a brief settle
-                if shootT < 0.12 { aimTarget = 0 }
+                pitchTarget = pitchTowardShotTarget(pose: pose)
+                shootPitch = pitchTarget
+                // raise starts after a brief settle, and only once facing the target
+                if shootT < 0.12 || turnActive { aimTarget = 0 }
+                eyeTarget = aimTarget
             }
             aimBlend = approach(aimBlend, aimTarget, dt, tau: 0.09)
             if abs(aimBlend - aimTarget) < 0.01 { aimBlend = aimTarget }
@@ -1248,6 +1638,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pose.eyeTrack = eyeBlend
             pose.pupilX = pupilX
             pose.pupilY = pupilY
+
+            // v7: look-around glances with the eyes (local +x = facing direction): look ahead, then back
+            if state == .checking && checkPhase == 0 {
+                let u = min(1, stateTime / lookDur)
+                let glance = sin(u * 2.0 * .pi)
+                pose.eyeTrack = min(1, sin(u * .pi) * 1.6)
+                pose.pupilX = glance
+                pose.pupilY = -0.1
+            }
+            // v7: while shooting, eyes look at the current target point
+            if state == .shooting && !shotTargets.isEmpty {
+                let idx = max(0, min(shotTargets.count - 1, shotsFired))
+                let t = shotTargets[idx]
+                let hp = headScreenPoint()
+                let dx = t.x - hp.x, dy = t.y - hp.y
+                let l = max(hypot(dx, dy), 0.001)
+                pose.pupilX = (pet.facingLeft ? -dx : dx) / l
+                pose.pupilY = dy / l
+            }
 
             if flashLeft > 0 {
                 pose.muzzleFlash = 1
@@ -1391,9 +1800,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 smokeEmitClock += dt
                 if smokeEmitClock >= 0.07 {
                     smokeEmitClock = 0
-                    let m = muzzleInView(pose: pose)
+                    let m = muzzleOnScreen(pose: pose)
                     let fx = cos(m.angle), fy = sin(m.angle)
-                    pet.effects.smoke.append(SmokeFX(x: m.p.x + fx * 4, y: m.p.y + fy * 4,
+                    fxView.fx.smoke.append(SmokeFX(x: m.p.x + fx * 4, y: m.p.y + fy * 4,
                                                      vx: fx * 8 + CGFloat.random(in: -4...4), vy: 22 + CGFloat.random(in: 0...8),
                                                      r: 2.2, life: 0.7, maxLife: 0.7))
                 }
@@ -1410,8 +1819,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         pet.pose = pose
-        pet.effects = pet.effects
-        pet.bob = bob
+        pet.bob = bob + turnBounce
         pet.tilt = tilt
         pet.squashX = sx
         pet.squashY = sy
@@ -1419,6 +1827,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         placePanel()
         pet.needsDisplay = true
         updateClickThrough()
+
+        // v7: overlay redraw only while FX exist; ordered out otherwise
+        if fxView.fx.isEmpty {
+            if fxShown {
+                fxView.needsDisplay = true
+                fxWindow.orderOut(nil)
+                fxShown = false
+            }
+        } else {
+            syncFXOverlayFrame()
+            if !fxShown {
+                fxWindow.orderFrontRegardless()
+                fxShown = true
+            }
+            fxView.needsDisplay = true
+        }
+    }
+
+    /// Pitch (deg above horizontal, forward positive) from the muzzle to the current shot target.
+    func pitchTowardShotTarget(pose: RigPose) -> CGFloat {
+        guard !shotTargets.isEmpty else { return 0 }
+        let idx = max(0, min(shotTargets.count - 1, shotsFired))
+        let t = shotTargets[idx]
+        let m = muzzleOnScreen(pose: pose)
+        let dx = t.x - m.p.x
+        let dy = t.y - m.p.y
+        let fwd = pet.facingLeft ? -dx : dx
+        var pitch = atan2(dy, max(fwd, 1)) * 180 / .pi
+        if fwd < 0 { pitch = dy > 0 ? 60 : -30 }
+        return max(-40, min(70, pitch))
     }
 
     // MARK: clicks (zero-hop preserved)
