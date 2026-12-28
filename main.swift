@@ -34,16 +34,44 @@ enum GrokBot {
         NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
     }
 
-    /// Opens the Main chat through the grokbot:// deep link. Falls back to launching the app.
+    /// Brings Grok Bot to the foreground (launches it if it is not running). No Accessibility needed.
+    @discardableResult
+    static func activateGrokBot() -> Bool {
+        if let app = running() {
+            let ok = app.activate(options: [.activateIgnoringOtherApps])
+            Log.write("activate running Grok Bot (ignoring other apps) -> \(ok)")
+            if ok { return true }
+        }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        let path = URL(fileURLWithPath: appPath)
+        if FileManager.default.fileExists(atPath: path.path) {
+            NSWorkspace.shared.openApplication(at: path, configuration: cfg, completionHandler: nil)
+            Log.write("openApplication \(appPath)")
+            return true
+        }
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            NSWorkspace.shared.openApplication(at: url, configuration: cfg, completionHandler: nil)
+            Log.write("openApplication \(url.path)")
+            return true
+        }
+        Log.write("Grok Bot not found")
+        return false
+    }
+
+    /// Opens the Main chat through the grokbot:// deep link, then explicitly brings Grok Bot
+    /// to the foreground. Falls back to launching the app. Never moves or animates Ghost.
     @discardableResult
     static func openMainChat() -> Bool {
+        var opened = false
         if NSWorkspace.shared.urlForApplication(toOpen: chatURL) != nil {
-            let ok = NSWorkspace.shared.open(chatURL)
-            Log.write("open deep link \(chatURL.absoluteString) -> \(ok)")
-            if ok { return true }
+            opened = NSWorkspace.shared.open(chatURL)
+            Log.write("open deep link \(chatURL.absoluteString) -> \(opened)")
         } else {
             Log.write("no handler registered for grokbot:// ; falling back to app launch")
         }
+        let front = activateGrokBot()
+        if opened || front { return true }
         return openApp()
     }
 
@@ -77,7 +105,7 @@ enum GrokBot {
 
 enum PetState { case walking, idle, dragging, falling, crashed, recovering }
 
-enum Sprite { case idle, walk1, walk2, crash }
+enum Sprite { case idle, walk1, walk2, walk3, walk4, crash }
 
 final class PetView: NSView {
     var images: [Sprite: NSImage] = [:]
@@ -136,6 +164,7 @@ final class PetView: NSView {
     private var didDrag = false
     private var pendingClick: DispatchWorkItem?
     private var maxMove: CGFloat = 0
+    static let dragThreshold: CGFloat = 10
 
     override func mouseDown(with event: NSEvent) {
         downPoint = NSEvent.mouseLocation
@@ -154,7 +183,8 @@ final class PetView: NSView {
         let p = NSEvent.mouseLocation
         let dx = p.x - downPoint.x, dy = p.y - downPoint.y
         maxMove = max(maxMove, hypot(dx, dy))
-        if !didDrag && hypot(dx, dy) >= 6 {
+        // A click stays a click until the pointer really travels >= 10 px.
+        if !didDrag && hypot(dx, dy) >= PetView.dragThreshold {
             didDrag = true
             pendingClick?.cancel()
             pendingClick = nil
@@ -176,7 +206,10 @@ final class PetView: NSView {
             return
         }
         if event.clickCount >= 2 { return }
-        if moved >= 6 { return }
+        if moved >= PetView.dragThreshold {
+            // moved far but never got a drag event: not a click
+            return
+        }
         // wait briefly to see whether this becomes a double click
         let work = DispatchWorkItem { [weak self] in
             self?.pendingClick = nil
@@ -238,14 +271,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var buttonHeld = false
 
     let tick: CGFloat = 1.0 / 60.0
-    let walkSpeed: CGFloat = 68
-    let stepInterval: CGFloat = 0.14
+    let walkSpeed: CGFloat = 72          // cruise speed, px/s
+    let frameInterval: CGFloat = 0.13    // seconds per walk frame at cruise (~7.7 fps)
+    /// Horizontal distance per walk frame at cruise; frames advance by distance so feet never skate.
+    var frameDistance: CGFloat { walkSpeed * frameInterval }
+    let walkAccel: CGFloat = 200         // px/s^2 ease-in
+    let walkDecel: CGFloat = 170         // px/s^2 ease-out before turning
+    let slowZone: CGFloat = 55           // px before an edge where he starts slowing
+    var currentSpeed: CGFloat = 0
+    var strideDist: CGFloat = 0
     let gravity: CGFloat = 2200
 
     var headroom: CGFloat { size * 0.30 }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Log.write("GhostBot v3 launched (zero-permission grokbot:// click)")
+        Log.write("GhostBot v4 launched (4-frame human walk, click opens Grok Bot without hopping)")
         let vf = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         pos = NSPoint(x: vf.maxX - size - 8, y: vf.minY)
 
@@ -268,15 +308,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pet = PetView(frame: NSRect(x: 0, y: 0, width: size, height: size + headroom))
         pet.headroom = headroom
         pet.autoresizingMask = [.width, .height]
-        for (key, name) in [(Sprite.idle, "ghost_idle"), (.walk1, "ghost_walk1"), (.walk2, "ghost_walk2"), (.crash, "ghost_crash")] {
+        for (key, name) in [(Sprite.idle, "ghost_idle"), (.walk1, "ghost_walk1"), (.walk2, "ghost_walk2"), (.walk3, "ghost_walk3"), (.walk4, "ghost_walk4"), (.crash, "ghost_crash")] {
             pet.images[key] = loadImage(name)
         }
         panel.contentView = pet
 
         pet.onSingleClick = { [weak self] in self?.handleSingleClick() }
         pet.onDoubleClick = { [weak self] in
-            Log.write("double click -> open Grok Bot main chat")
-            self?.startHop(count: 2)
+            Log.write("double click -> open Grok Bot main chat (no hop)")
             GrokBot.openMainChat()
         }
         pet.menuProvider = { [weak self] in self?.buildMenu() ?? NSMenu() }
@@ -316,6 +355,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         endPause = false
         frameClock = 0
         walkStep = 0
+        strideDist = 0
+        currentSpeed = 0          // ease in from a standstill
     }
 
     func enterIdle() {
@@ -439,30 +480,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .walking:
             if paused { enterIdle(); break }
             let dir: CGFloat = pet.facingLeft ? -1 : 1
-            pos.x += dir * walkSpeed * dt
-            var reachedEnd = false
-            if pet.facingLeft && pos.x <= leftEdge { pos.x = leftEdge; reachedEnd = true }
-            if !pet.facingLeft && pos.x >= rightEdge { pos.x = rightEdge; reachedEnd = true }
+            let remaining = pet.facingLeft ? (pos.x - leftEdge) : (rightEdge - pos.x)
+
+            // ease-out as he approaches the edge, ease-in after starting
+            var target = walkSpeed
+            if remaining < slowZone {
+                target = max(walkSpeed * 0.18, walkSpeed * remaining / slowZone)
+            }
+            if currentSpeed < target {
+                currentSpeed = min(target, currentSpeed + walkAccel * dt)
+            } else {
+                currentSpeed = max(target, currentSpeed - walkDecel * dt)
+            }
+            let step = min(currentSpeed * dt, max(0, remaining))
+            pos.x += dir * step
             pos.y = ground
 
-            // 4-step cycle: idle -> walk1 -> walk2 -> walk1
-            frameClock += dt
-            if frameClock >= stepInterval {
-                frameClock -= stepInterval
+            var reachedEnd = false
+            if pet.facingLeft && pos.x <= leftEdge + 0.01 { pos.x = leftEdge; reachedEnd = true }
+            if !pet.facingLeft && pos.x >= rightEdge - 0.01 { pos.x = rightEdge; reachedEnd = true }
+
+            // 4-frame human cycle driven by distance travelled:
+            // walk1 contact (L fwd) -> walk2 passing -> walk3 contact (R fwd) -> walk4 passing
+            strideDist += step
+            while strideDist >= frameDistance {
+                strideDist -= frameDistance
                 walkStep = (walkStep + 1) % 4
             }
-            switch walkStep {
-            case 0: pet.sprite = .idle
-            case 2: pet.sprite = .walk2
-            default: pet.sprite = .walk1
-            }
-            walkPhase += dt * (2 * .pi / (stepInterval * 2))   // one bob per two steps
-            bob = abs(sin(walkPhase)) * 3.0
-            tilt = -dir * 2.0 * .pi / 180.0 + sin(walkPhase) * 0.012 * dir
+            let cycle: [Sprite] = [.walk1, .walk2, .walk3, .walk4]
+            pet.sprite = cycle[walkStep]
+
+            // stride phase 0..2pi over the full 4-frame cycle; contacts at 0 and pi, passing at pi/2 and 3pi/2
+            let phase = (CGFloat(walkStep) + strideDist / frameDistance) / 4 * 2 * .pi
+            let speedRatio = min(1, currentSpeed / walkSpeed)
+            // 0 px on contact frames, 2.5 px up on passing frames
+            bob = 2.5 * (0.5 - 0.5 * cos(phase * 2)) * speedRatio
+            // subtle forward lean (~2.5 degrees) in the direction of travel
+            tilt = -dir * 2.5 * .pi / 180.0 * speedRatio
             if reachedEnd {
                 state = .idle
                 stateTime = 0
                 endPause = true
+                currentSpeed = 0
                 pet.sprite = .idle
             }
 
@@ -619,9 +678,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: clicks
 
     func handleSingleClick() {
-        startHop(count: 1)
-        pet.needsDisplay = true
-        Log.write("single click -> open Grok Bot main chat via grokbot://")
+        // A clean click never hops, lifts, or moves Ghost; it only opens Grok Bot.
+        hopTime = -1
+        Log.write("single click -> open Grok Bot main chat via grokbot:// (no hop), state=\(state) y=\(Int(pos.y))")
         GrokBot.openMainChat()
     }
 
