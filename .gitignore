@@ -1,0 +1,63 @@
+# Rust
+target/
+**/*.rs.bk
+
+# Swift and Xcode
+.build/
+DerivedData/
+*.xcodeproj/xcuserdata/
+xcuserdata/
+*.xcuserdatad
+*.swiftmodule
+*.swiftdoc
+*.modulemap.cache
+
+# Build outputs and binaries
+build/
+dist/
+*.app/
+*.a
+*.o
+*.obj
+*.dylib
+*.so
+*.rlib
+*.rmeta
+*.d
+*.dSYM/
+*.dmg
+*.pkg
+*.zip
+*.tar.gz
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Signing material and secrets
+.easybot-signing/
+*.p12
+*.pfx
+*.pem
+*.key
+*.cer
+*.cert
+*.crt
+*.der
+*.mobileprovision
+*.provisionprofile
+*keychain
+*keychain-db
+.env
+.env.*
+
+# Editors, logs, and local backups
+.idea/
+.vscode/
+*.swp
+*~
+*.bak
+*.bak-*
+*.log

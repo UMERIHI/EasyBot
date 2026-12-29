@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 240">
+<defs>
+  <radialGradient id="hood" cx="48%" cy="43%" r="58%">
+    <stop offset="0%" stop-color="#54525b"/>
+    <stop offset="68%" stop-color="#393842"/>
+    <stop offset="100%" stop-color="#272630"/>
+  </radialGradient>
+  <radialGradient id="bone" cx="48%" cy="43%" r="58%">
+    <stop offset="0%" stop-color="#fffefa"/>
+    <stop offset="68%" stop-color="#fbfaf8"/>
+    <stop offset="100%" stop-color="#e0dcda"/>
+  </radialGradient>
+  <radialGradient id="olive" cx="48%" cy="43%" r="58%">
+    <stop offset="0%" stop-color="#93966a"/>
+    <stop offset="68%" stop-color="#72774e"/>
+    <stop offset="100%" stop-color="#525739"/>
+  </radialGradient>
+  <radialGradient id="cloth" cx="48%" cy="43%" r="58%">
+    <stop offset="0%" stop-color="#566079"/>
+    <stop offset="68%" stop-color="#39445c"/>
+    <stop offset="100%" stop-color="#252938"/>
+  </radialGradient>
+  <linearGradient id="steel" x1="0" y1="0" x2="0.08" y2="1">
+    <stop offset="0%" stop-color="#94929d"/>
+    <stop offset="68%" stop-color="#717380"/>
+    <stop offset="100%" stop-color="#505262"/>
+  </linearGradient>
+  <linearGradient id="boot" x1="0" y1="0" x2="0.08" y2="1">
+    <stop offset="0%" stop-color="#655e59"/>
+    <stop offset="68%" stop-color="#494346"/>
+    <stop offset="100%" stop-color="#302e32"/>
+  </linearGradient>
+  <linearGradient id="iris" x1="0" y1="0" x2="0.08" y2="1">
+    <stop offset="0%" stop-color="#251b19"/>
+    <stop offset="68%" stop-color="#34241e"/>
+    <stop offset="100%" stop-color="#50382b"/>
+  </linearGradient>
+  <linearGradient id="gun" x1="0" y1="0" x2="0.08" y2="1">
+    <stop offset="0%" stop-color="#555660"/>
+    <stop offset="68%" stop-color="#363640"/>
+    <stop offset="100%" stop-color="#23232b"/>
+  </linearGradient>
+  <linearGradient id="bandShade" x1="0" y1="0" x2="0.08" y2="1">
+    <stop offset="0%" stop-color="#a5a37a"/>
+    <stop offset="68%" stop-color="#818259"/>
+    <stop offset="100%" stop-color="#555839"/>
+  </linearGradient>
+</defs>
+<g id="pelvis" data-pivot="100,192">
+  <ellipse cx="100" cy="233" rx="54" ry="6" fill="#19151e" fill-opacity="0.09"/>
+  <ellipse cx="100" cy="233" rx="45" ry="4" fill="#19151e" fill-opacity="0.15"/>
+  <path fill="url(#cloth)" stroke="#1c1b21" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M63 181 Q49 218 99 216 Q145 217 137 180Z"/>
+</g>
+<g id="leg_back" data-pivot="77,192">
+  <path fill="#30374b" stroke="#1c1b21" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round" d="M62 184 Q59 196 64 219 L90 219 Q98 199 93 184Z"/>
+  <path fill="none" stroke="#696e82" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="M66 203 Q73 207 84 204"/>
+  <path fill="#403c40" stroke="#1c1b21" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round" d="M61 214 Q61 206 70 206 L82 206 Q88 206 91 213 Q107 214 107 226 Q107 232 98 232 L66 232 Q59 232 60 225Z"/>
+  <path fill="none" stroke="#1c1b21" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" d="M62 226 Q82 229 106 225 M78 211 L88 210 M81 216 L91 215"/>
+  <path fill="none" stroke="#a1988a" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="M95 217 Q100 218 102 221"/>
+</g>
+<g id="leg_front" data-pivot="117,192">
+  <path fill="url(#cloth)" stroke="#1c1b21" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round" d="M102 187 Q99 199 104 222 L130 222 Q138 202 133 187Z"/>
+  <path fill="none" stroke="#696e82" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="M106 206 Q113 210 124 207"/>
+  <path fill="url(#boot)" stroke="#1c1b21" stroke-width="3.3" stroke-linejoin="round" stroke-linecap="round" d="M101 217 Q101 209 110 209 L122 209 Q128 209 131 216 Q147 217 147 229 Q147 235 138 235 L106 235 Q99 235 100 228Z"/>
+  <path fill="none" stroke="#1c1b21" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" d="M102 229 Q122 232 146 228 M118 214 L128 213 M121 219 L131 218"/>
+  <path fill="none" stroke="#a1988a" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="M135 220 Q140 221 142 224"/>
+</g>
+<g id="arm_back" data-pivot="79,162">
+  <path fill="url(#cloth)" stroke="#1c1b21" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round" d="M118 160 Q135 151 144 167 L154 185 Q158 201 139 198 Q122 194 118 160Z"/>
+</g>
+<g id="torso" data-pivot="100,184">
+  <path fill="url(#cloth)" stroke="#1c1b21" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" d="M66 148 Q48 167 61 198 C69 210 131 208 140 197 Q148 178 136 150Z"/>
+  <path fill="url(#steel)" stroke="#1c1b21" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M67 156 Q92 146 134 151 L140 185 Q109 196 64 188Z"/>
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M78 154 L128 152 L128 165 L80 167Z"/>
+  <path fill="#a6a3ac" stroke="#1c1b21" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M85 162 L123 160 Q125 160 124 166 L86 169Z"/>
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" d="M62 185 Q96 191 140 183 L140 194 Q106 202 63 196Z"/>
+  <path fill="#383945" stroke="#1c1b21" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M66 186 q14 -2 14 1 l1 10 q0 3 -14 2Z"/>
+  <path fill="#383945" stroke="#1c1b21" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M84 186 q14 -2 14 1 l1 10 q0 3 -14 2Z"/>
+  <path fill="#383945" stroke="#1c1b21" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M126 186 q14 -2 14 1 l1 10 q0 3 -14 2Z"/>
+  <path fill="url(#cloth)" stroke="#1c1b21" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M53 157 Q52 142 73 136 L128 134 Q144 136 144 156 Q125 151 109 163 Q82 151 53 157Z"/>
+</g>
+<g id="head" data-pivot="100,149">
+  <path fill="url(#hood)" stroke="#1c1b21" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" d="M18 86 C17 41 45 11 91 9 C141 3 174 27 182 77 Q188 101 178 124 Q169 145 137 150 Q120 153 110 160 C87 149 52 156 31 133 Q16 115 18 86Z"/>
+  <path fill="#292832" d="M23 74 Q39 30 73 24 Q37 47 36 102 Q35 139 94 149 Q23 146 23 74Z"/>
+  <path fill="none" stroke="#87828b" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" opacity="0.23" d="M154 35 Q174 57 176 88 M48 56 Q53 46 61 40"/>
+</g>
+<g id="mask" data-pivot="100,149">
+  <path fill="url(#bone)" stroke="#1c1b21" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round" d="M58 21 Q69 15 79 15 Q95 33 102 55 L83 61 Q73 37 58 21Z"/>
+  <path fill="url(#bone)" stroke="#1c1b21" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" d="M118 14 L131 17 Q148 37 152 64 L141 60 Q134 34 118 14Z"/>
+  <path fill="url(#bone)" stroke="#1c1b21" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" d="M56 66 C63 54 104 48 123 48 Q150 49 158 63 C163 74 175 89 172 100 Q168 122 151 131 Q145 135 135 137 Q132 145 126 141 Q123 150 116 144 Q110 152 106 145 Q99 150 97 143 C79 139 58 137 51 121 Q43 100 49 82Z"/>
+  <path fill="#c1bab9" opacity="0.42" d="M51 82 Q47 124 72 132 Q52 129 50 111 Q46 99 51 82Z"/>
+  <path fill="#29272b" d="M76 56 Q80 76 78 101 L81 101 Q82 76 78 56Z M92 52 Q96 77 93 100 L96 100 Q99 74 94 52Z M133 50 Q132 79 127 98 L131 98 Q134 73 135 51Z M148 56 Q149 77 144 97 L147 97 Q151 77 150 57Z"/>
+  <path fill="#27242a" d="M107 125 Q112 113 115 118 Q123 127 117 125 Q114 122 110 125 Q106 128 107 125Z"/>
+  <path fill="none" stroke="#1c1b21" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" d="M111 99 L112 103 M115 98 L116 102"/>
+  <path fill="#ffffff" stroke="#1c1b21" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" d="M60 103 Q74 99 102 100 C107 113 97 126 81 125 Q59 126 60 103Z"/>
+  <path fill="#ffffff" stroke="#1c1b21" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" d="M122 99 Q141 95 159 97 Q162 120 141 120 Q122 120 122 99Z"/>
+  <path fill="none" stroke="#1c1b21" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M59 103 Q76 99 102 100 M122 99 Q141 95 159 97"/>
+</g>
+<g id="band" data-pivot="100,149">
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M18 77 Q17 47 36 34 L47 43 Q33 58 34 81Z"/>
+  <path fill="url(#bandShade)" stroke="#1c1b21" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" d="M22 49 C43 4 113 -12 157 25 Q171 37 176 55 C151 7 72 5 38 57Z"/>
+  <path fill="none" stroke="#d9d0a5" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" opacity="0.47" d="M33 45 Q53 16 94 13"/>
+</g>
+<g id="cup" data-pivot="100,149">
+  <path fill="none" stroke="#1c1b21" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M30 119 Q39 147 69 145"/>
+  <path fill="none" stroke="#55545e" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" d="M30 119 Q39 147 69 145"/>
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M62 142 Q77 139 76 146 Q75 152 63 149Z"/>
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" d="M21 67 Q45 58 46 88 L45 110 Q42 132 24 128Z"/>
+  <path fill="url(#olive)" stroke="#1c1b21" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round" d="M13 67 Q18 63 30 65 Q40 66 39 81 L38 107 Q37 127 21 128 C6 129 4 118 5 96 Q5 72 13 67Z"/>
+  <path fill="none" stroke="#40412f" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" d="M32 78 L31 106 Q30 121 17 121"/>
+  <path fill="none" stroke="#c4bc8e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" opacity="0.62" d="M12 87 Q11 72 18 71 M32 73 L32 74"/>
+</g>
+<g id="eyes" data-pivot="113,103">
+  <path fill="url(#iris)" d="M68 103 Q79 101 95 101 C96 119 68 120 68 103Z"/>
+  <path fill="url(#iris)" d="M128 100 Q140 98 152 98 C153 114 129 116 128 100Z"/>
+  <path fill="none" stroke="#fffefd" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" d="M91 106 L92 106 M148 102 L149 102"/>
+</g>
+<g id="arm_front" data-pivot="79,162">
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" d="M72 164 L91 167 L100 164 L112 164 L114 158 L125 158 L127 164 L159 164 L160 178 L133 179 L136 194 L125 195 L120 180 L110 180 L105 198 L95 196 L98 179 L75 180Z"/>
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" d="M160 168 H181 V174 H160Z M176 166 H185 V176 H176Z"/>
+  <path fill="none" stroke="#999aa6" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="M103 169 H126 M135 169 H138 M144 169 H147 M153 169 H155"/>
+  <path fill="url(#cloth)" stroke="#1c1b21" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round" d="M77 158 C58 150 48 176 61 190 Q69 201 96 193 L96 176 Q81 177 77 158Z"/>
+  <path fill="none" stroke="#262633" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" d="M83 175 L80 194 M65 167 Q64 177 73 180"/>
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" d="M88 181 q0 -6 7 -6 l10 0 q6 0 6 7 l-1 8 q-1 8 -11 8 q-13 0 -12 -10Z"/>
+  <path fill="none" stroke="#f2eeea" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" d="M93 181 l0 6 m6 -6 l0 7 m6 -7 l0 5"/>
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" d="M103 177 Q113 172 118 177 Q119 182 110 183"/>
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" d="M138 180 q0 -6 7 -6 l10 0 q6 0 6 7 l-1 8 q-1 8 -11 8 q-13 0 -12 -10Z"/>
+  <path fill="none" stroke="#f2eeea" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" d="M143 180 l0 6 m6 -6 l0 7 m6 -7 l0 5"/>
+</g>
+<g id="square_hold" data-pivot="100,162">
+  <path fill="url(#cloth)" stroke="#1c1b21" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round" d="M72 157 Q48 156 55 184 Q59 201 87 194 L113 194 Q141 201 145 184 Q152 156 128 157 L107 177 L93 177Z"/>
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" d="M79 169 H121 L116 190 H84Z"/>
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" d="M68 180 q0 -6 7 -6 l10 0 q6 0 6 7 l-1 8 q-1 8 -11 8 q-13 0 -12 -10Z"/>
+  <path fill="none" stroke="#f2eeea" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" d="M73 180 l0 6 m6 -6 l0 7 m6 -7 l0 5"/>
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" d="M109 180 q0 -6 7 -6 l10 0 q6 0 6 7 l-1 8 q-1 8 -11 8 q-13 0 -12 -10Z"/>
+  <path fill="none" stroke="#f2eeea" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" d="M114 180 l0 6 m6 -6 l0 7 m6 -7 l0 5"/>
+  <path fill="url(#gun)" stroke="#1c1b21" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round" d="M91 179 L93 165 H107 L109 179Z"/>
+  <circle cx="100" cy="179" r="11" fill="#51535f" stroke="#1c1b21" stroke-width="3"/>
+  <circle cx="100" cy="179" r="6" fill="#17171e"/>
+</g>
+</svg>
